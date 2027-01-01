@@ -6,6 +6,7 @@ filesystem substitution and OS-level isolation require later independent gates.
 
 from contextlib import contextmanager, closing
 from dataclasses import asdict, dataclass
+import errno
 import hashlib
 import json
 import os
@@ -13,11 +14,21 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import threading
 import time
 from uuid import uuid4
 
 from . import REVISION
 from .paths import absent, checked, regular
+
+try:
+    import fcntl
+except ImportError:  # The guarded live ledger is POSIX-only for now.
+    fcntl = None
+
+
+_LIVE_MUTEX = threading.Lock()
+_LIVE_TIMEOUT = 5.0
 
 
 class LedgerRejected(Exception):
@@ -1672,18 +1683,10 @@ class Ledger:
         try:
             self.workspace = checked(workspace)
             self.db = checked(db_path, self.workspace)
-            self._check_path(new=initialize)
             if initialize:
-                _require(absent(self.db))
-                # Only create absent private state directories within the workspace.
-                parent = self.workspace
-                for part in self.db.parent.relative_to(self.workspace).parts:
-                    parent /= part
-                    parent.mkdir(mode=0o700, exist_ok=True)
-                self._check_path(new=True)
-                os.close(os.open(self.db, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
-                with self._transaction(create=True):
-                    pass
+                with self._live_guard(create=True, write=True) as (fd, deadline):
+                    with self._transaction_guarded(fd, deadline, create=True):
+                        pass
             else:
                 with self._transaction(write=False):
                     pass
@@ -1692,7 +1695,8 @@ class Ledger:
         except OSError:
             raise LedgerStorageError("offline ledger storage failed") from None
 
-    def _check_path(self, *, new=False, empty=False):
+    def _check_structure(self, *, new=False):
+        """Only pathname structure and stat metadata, never file contents/sidecars."""
         _require(checked(self.workspace) == self.workspace and checked(self.db, self.workspace) == self.db)
         _require(self.db != self.workspace and ".git" not in self.db.relative_to(self.workspace).parts)
         parent = self.workspace
@@ -1706,23 +1710,103 @@ class Ledger:
             if parent == self.db.parent:
                 _require(stat.S_IMODE(info.st_mode) == 0o700)
             parent /= part
-        for suffix in ("-journal", "-wal", "-shm"):
-            _require(absent(Path(str(self.db) + suffix)))
         if absent(self.db):
-            _require(new and not empty)
-            return
+            _require(new)
+            return None
         info = self.db.lstat()
+        self._check_live_stat(info)
+        return info
+
+    @staticmethod
+    def _check_live_stat(info):
         _require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.geteuid()
                  and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size <= MAX_STATE)
+
+    def _check_live_inode(self, fd):
+        info = self._check_structure()
+        opened = os.fstat(fd)
+        self._check_live_stat(opened)
+        _require(_inode(info) == _inode(opened))
+        return opened
+
+    def _check_path(self, fd, *, empty=False):
+        """Full pre-SQLite checks under the cooperative live inode guard."""
+        info = self._check_live_inode(fd)
+        for suffix in ("-journal", "-wal", "-shm"):
+            _require(absent(Path(str(self.db) + suffix)))
         if empty:
             _require(info.st_size == 0)
             return
         regular(info, MAX_STATE)
-        with os.fdopen(os.open(self.db, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-            header = stream.read(100)
+        header = os.pread(fd, 100, 0)
         _require(header.startswith(b"SQLite format 3\0") and header[18:20] == b"\1\1"
                  and int.from_bytes(header[68:72], "big") == APP_ID
                  and int.from_bytes(header[60:64], "big") == SCHEMA_VERSION)
+
+    @contextmanager
+    def _live_guard(self, *, write, create=False, deadline=None):
+        """Serialize cooperating Core threads/processes through SQLite close.
+
+        The local mutex is needed independently of flock: closing any fd of
+        a live inode in the same process can release SQLite POSIX record locks.
+        The inode lock is advisory, not hostile-process isolation.
+        """
+        if fcntl is None:
+            raise LedgerStorageError("offline ledger storage failed")
+        if deadline is None:
+            deadline = time.monotonic() + _LIVE_TIMEOUT
+        if not _LIVE_MUTEX.acquire(timeout=_remaining(deadline)):
+            raise LedgerStorageError("offline ledger storage failed")
+        fd = None
+        locked = False
+        try:
+            _remaining(deadline)
+            info = self._check_structure(new=create)
+            if create:
+                _require(write and info is None)
+                # With no live inode, there is no cooperating writer journal
+                # to wait for. Preserve the original no-write refusal for
+                # arbitrary existing sidecars before creating any directory or DB.
+                for suffix in ("-journal", "-wal", "-shm"):
+                    _require(absent(Path(str(self.db) + suffix)))
+                parent = self.workspace
+                for part in self.db.parent.relative_to(self.workspace).parts:
+                    parent /= part
+                    parent.mkdir(mode=0o700, exist_ok=True)
+                _require(self._check_structure(new=True) is None)
+                fd = os.open(self.db, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+                info = self.db.lstat()
+            else:
+                fd = os.open(self.db, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            opened = os.fstat(fd)
+            self._check_live_stat(opened)
+            _require(_inode(opened) == _inode(info) and not os.get_inheritable(fd))
+            mode = fcntl.LOCK_EX if write else fcntl.LOCK_SH
+            while True:
+                _remaining(deadline)
+                try:
+                    fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                        raise LedgerStorageError("offline ledger storage failed") from None
+                    time.sleep(min(0.01, _remaining(deadline)))
+            # A cooperating writer's legitimate rollback journal is gone
+            # before this check. An arbitrary sidecar is still a hard denial.
+            self._check_path(fd, empty=create)
+            _remaining(deadline)
+            yield fd, deadline
+        finally:
+            try:
+                if fd is not None:
+                    try:
+                        if locked:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                    finally:
+                        os.close(fd)
+            finally:
+                _LIVE_MUTEX.release()
 
     def _checkpoint_destination(self, value, *, create):
         path = _checkpoint_path_value(value)
@@ -1751,15 +1835,16 @@ class Ledger:
 
     @contextmanager
     def _checkpoint_live(self, deadline):
-        self._check_path()
-        with closing(_checkpoint_connect(self.db, deadline)) as con:
-            _checkpoint_config(con, deadline)
-            con.execute("BEGIN")
-            # Force the first read now, pinning the same read transaction used
-            # for validation, state digest, and SQLite's backup source.
-            con.execute("SELECT count(*) FROM sqlite_schema").fetchone()
-            _checkpoint_validate(con, self.workspace, self.db, deadline)
-            yield con
+        with self._live_guard(write=False, deadline=deadline) as (fd, deadline):
+            self._check_live_inode(fd)
+            with closing(_checkpoint_connect(self.db, deadline)) as con:
+                _checkpoint_config(con, deadline)
+                con.execute("BEGIN")
+                # Force the first read now, pinning the same read transaction used
+                # for validation, state digest, and SQLite's backup source.
+                con.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+                _checkpoint_validate(con, self.workspace, self.db, deadline)
+                yield con
 
     def create_offline_checkpoint(self, backup_path: str | Path, checkpoint_id: str,
                                   binding: OfflineCheckpointBinding) -> OfflineCheckpointManifest:
@@ -1875,9 +1960,21 @@ class Ledger:
     @contextmanager
     def _transaction(self, *, create=False, write=True):
         try:
-            self._check_path(empty=create)
+            with self._live_guard(create=create, write=write) as (fd, deadline):
+                with self._transaction_guarded(fd, deadline, create=create, write=write) as con:
+                    yield con
+        except (ValueError, TypeError, KeyError, RecursionError):
+            raise LedgerRejected("offline ledger rejected") from None
+        except (sqlite3.Error, OSError):
+            raise LedgerStorageError("offline ledger storage failed") from None
+
+    @contextmanager
+    def _transaction_guarded(self, fd, deadline, *, create=False, write=True):
+        """SQLite work with an already-held local mutex and inode flock."""
+        try:
             mode = "rw" if write else "ro"
-            with closing(sqlite3.connect(self.db.as_uri() + "?mode=" + mode, uri=True, timeout=1)) as con:
+            self._check_live_inode(fd)
+            with closing(sqlite3.connect(self.db.as_uri() + "?mode=" + mode, uri=True, timeout=min(1, _remaining(deadline)))) as con:
                 con.row_factory = sqlite3.Row
                 con.execute("PRAGMA foreign_keys=ON")
                 con.execute("PRAGMA trusted_schema=OFF")
