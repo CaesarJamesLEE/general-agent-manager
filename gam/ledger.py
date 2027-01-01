@@ -151,8 +151,87 @@ class OfflineCheckpointManifest:
     size_bytes: int
 
 
+@dataclass(frozen=True)
+class OfflinePrincipal:
+    principal_id: str
+    project_id: str
+    task_id: str
+    attempt_id: str
+    run_id: str
+    worker_id: str
+    actor_id: str
+    role: str
+    provider_id: str
+    model_id: str
+
+
+@dataclass(frozen=True)
+class OfflineEffect:
+    channel: str
+    operation: str
+    target_id: str
+    resource_id: str
+    purpose: str
+    data_class: str
+    destination_id: str
+    risk: str
+    impact_digest: str
+
+
+@dataclass(frozen=True)
+class OfflineConsentDecision:
+    decision_id: str
+    grantor_id: str
+    principal_id: str
+    intent: DispatchIntent
+    effect: OfflineEffect
+    decision: str
+    boot_id: str
+    expires_utc_ns: int
+    expires_boottime_ns: int
+    generation: int
+    security_epoch: int
+    allowed_layers: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class OfflineCapability:
+    capability_id: str
+    decision_id: str
+    principal_id: str
+    intent: DispatchIntent
+    effect: OfflineEffect
+    boot_id: str
+    expires_utc_ns: int
+    expires_boottime_ns: int
+    generation: int
+    security_epoch: int
+    single_use: bool
+    delegable: bool
+
+
+@dataclass(frozen=True)
+class OfflineConsentRequest:
+    request_id: str
+    principal_id: str
+    capability_id: str
+    intent: DispatchIntent
+    effect: OfflineEffect
+    provider_id: str
+    model_id: str
+
+
+@dataclass(frozen=True)
+class OfflineRevocation:
+    command_id: str
+    decision_id: str
+    grantor_id: str
+    expected_generation: int
+    evidence_digest: str
+
+
 APP_ID = int.from_bytes(b"GAML", "big")
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 MAX_INT = (1 << 63) - 1
 MAX_STATE = 64 * 1024 * 1024
 MAX_ROWS = 4096
@@ -161,6 +240,9 @@ CHECKPOINT_TIMEOUT = 5.0
 OUTCOMES = {"unknown", "confirmed-succeeded", "confirmed-failed", "confirmed-not-started"}
 MANAGERS = {"general-manager", "project-manager"}
 ROLES = MANAGERS | {"researcher", "tester", "coder", "reviewer", "assistant"}
+CONSENT_LAYERS = {"user", "workspace", "project", "task", "provider", "model", "worker", "scope", "lease",
+                  "data-class", "budget", "operation", "target"}
+EFFECT_CHANNELS = {"information", "dependency", "git_ci", "inference", "local-effect"}
 
 
 def _uint_column(name):
@@ -194,6 +276,13 @@ SCHEMA = (
     "CREATE TABLE settlement_fixtures (settlement_id TEXT PRIMARY KEY, document TEXT NOT NULL, digest TEXT NOT NULL)",
     f"CREATE TABLE settlements (settlement_id TEXT PRIMARY KEY REFERENCES settlement_fixtures(settlement_id), operation_id TEXT UNIQUE NOT NULL REFERENCES operations(operation_id), receipt_event_id TEXT UNIQUE NOT NULL REFERENCES inbox(event_id), document TEXT NOT NULL, digest TEXT NOT NULL, outcome TEXT NOT NULL CHECK(outcome IN ('settled','overrun')), {_uint_column('ordinal')} UNIQUE CHECK(ordinal>0), audit_id TEXT UNIQUE NOT NULL REFERENCES audit(event_id), outbox_id TEXT UNIQUE NOT NULL REFERENCES outbox(outbox_id))",
     "CREATE TABLE pool_blocks (pool_id TEXT PRIMARY KEY, settlement_id TEXT UNIQUE NOT NULL REFERENCES settlements(settlement_id))",
+    "CREATE TABLE principals (principal_id TEXT PRIMARY KEY, document TEXT NOT NULL, digest TEXT NOT NULL)",
+    f"CREATE TABLE decisions (decision_id TEXT PRIMARY KEY, document TEXT NOT NULL, digest TEXT NOT NULL, {_uint_column('current_generation')}, {_bool_column('revoked')}, revocation_id TEXT UNIQUE REFERENCES revocations(command_id), CHECK((revoked=0 AND revocation_id IS NULL) OR (revoked=1 AND revocation_id IS NOT NULL)))",
+    "CREATE TABLE capabilities (capability_id TEXT PRIMARY KEY, document TEXT NOT NULL, digest TEXT NOT NULL)",
+    "CREATE TABLE revocation_fixtures (command_id TEXT PRIMARY KEY, document TEXT NOT NULL, digest TEXT NOT NULL)",
+    "CREATE TABLE consent_audit (event_id TEXT PRIMARY KEY, decision_id TEXT UNIQUE NOT NULL REFERENCES decisions(decision_id), event TEXT NOT NULL)",
+    "CREATE TABLE consent_outbox (outbox_id TEXT PRIMARY KEY, decision_id TEXT UNIQUE NOT NULL REFERENCES decisions(decision_id), event TEXT NOT NULL)",
+    f"CREATE TABLE revocations (command_id TEXT PRIMARY KEY REFERENCES revocation_fixtures(command_id), decision_id TEXT UNIQUE NOT NULL REFERENCES decisions(decision_id), document TEXT NOT NULL, digest TEXT NOT NULL, {_uint_column('generation')}, boot_id TEXT NOT NULL, {_uint_column('utc_ns')}, {_uint_column('boottime_ns')}, {_bool_column('trusted')}, audit_id TEXT UNIQUE NOT NULL REFERENCES consent_audit(event_id), outbox_id TEXT UNIQUE NOT NULL REFERENCES consent_outbox(outbox_id))",
 )
 
 
@@ -348,6 +437,106 @@ def _decode_settlement(document):
     _offline_settlement(s)
     _require(_json(asdict(s)) == document)
     return s
+
+
+def _principal(value):
+    _require(type(value) is OfflinePrincipal)
+    for name in ("principal_id", "project_id", "task_id", "attempt_id", "run_id", "worker_id", "actor_id", "provider_id", "model_id"):
+        _id(getattr(value, name))
+    _require(type(value.role) is str and value.role in ROLES)
+
+
+def _effect(value):
+    _require(type(value) is OfflineEffect)
+    _require(type(value.channel) is str and value.channel in EFFECT_CHANNELS)
+    _require(type(value.risk) is str and value.risk in {"low", "high"})
+    for name in ("operation", "target_id", "resource_id", "purpose", "data_class", "destination_id"):
+        _id(getattr(value, name))
+    _hex(value.impact_digest, (64,))
+
+
+def _consent_intent(value):
+    _id(value.principal_id)
+    _intent(value.intent)
+    _effect(value.effect)
+
+
+def _consent_lease(value):
+    _consent_intent(value)
+    _id(value.boot_id)
+    for field in ("expires_utc_ns", "expires_boottime_ns", "generation", "security_epoch"):
+        _integer(getattr(value, field))
+
+
+def _decision(value):
+    _require(type(value) is OfflineConsentDecision)
+    _id(value.decision_id)
+    _id(value.grantor_id)
+    _consent_lease(value)
+    _require(type(value.decision) is str and value.decision in {"Allowed", "Denied", "Pending"})
+    _tuple(value.allowed_layers, str)
+    _require(len(value.allowed_layers) <= len(CONSENT_LAYERS) and len(set(value.allowed_layers)) == len(value.allowed_layers)
+             and set(value.allowed_layers) <= CONSENT_LAYERS)
+
+
+def _capability(value):
+    _require(type(value) is OfflineCapability)
+    _id(value.capability_id)
+    _id(value.decision_id)
+    _consent_lease(value)
+    _boolean(value.single_use)
+    _boolean(value.delegable)
+
+
+def _consent_request(value):
+    _require(type(value) is OfflineConsentRequest)
+    for name in ("request_id", "capability_id", "provider_id", "model_id"):
+        _id(getattr(value, name))
+    _consent_intent(value)
+
+
+def _revocation(value):
+    _require(type(value) is OfflineRevocation)
+    for name in ("command_id", "decision_id", "grantor_id"):
+        _id(getattr(value, name))
+    _integer(value.expected_generation)
+    _hex(value.evidence_digest, (64,))
+
+
+CONSENT_FIXTURES = (("principals", "principal_id", OfflinePrincipal, _principal),
+                    ("decisions", "decision_id", OfflineConsentDecision, _decision),
+                    ("capabilities", "capability_id", OfflineCapability, _capability),
+                    ("revocation_fixtures", "command_id", OfflineRevocation, _revocation))
+
+
+def _decode_consent(document, cls, validate):
+    _require(type(document) is str and len(document) <= MAX_STATE)
+    d = json.loads(document)
+    _require(type(d) is dict)
+    if cls in (OfflineConsentDecision, OfflineCapability):
+        d["intent"] = _decode_intent(_json(d["intent"]))
+        d["effect"] = OfflineEffect(**d["effect"])
+    if cls is OfflineConsentDecision:
+        _require(type(d.get("allowed_layers")) is list)
+        d["allowed_layers"] = tuple(d["allowed_layers"])
+    value = cls(**d)
+    validate(value)
+    _require(_json(asdict(value)) == document)
+    return value
+
+
+def _revocation_event(revocation, decision, row):
+    return {**asdict(revocation), "event_id": row["audit_id"], "event_type": "consent.revoked",
+            "notification_required": True, "generation": row["generation"], "revoked": True,
+            "boot_id": row["boot_id"], "utc_ns": row["utc_ns"], "boottime_ns": row["boottime_ns"],
+            "trusted": bool(row["trusted"]), "principal_id": decision.principal_id,
+            "decision": decision.decision, "intent": asdict(decision.intent), "effect": asdict(decision.effect)}
+
+
+def _revocation_response(row, status):
+    return {"status": status, "command_id": row["command_id"], "decision_id": row["decision_id"],
+            "generation": row["generation"], "audit_id": row["audit_id"], "outbox_id": row["outbox_id"],
+            "dispatch_allowed": False}
 
 
 def _rows(con, table, order):
@@ -512,6 +701,56 @@ def _result_response(row, receipt, status):
             "dispatch_allowed": False}
 
 
+def _validate_consent(rows, clock):
+    fixtures = {}
+    total_bounds = 0
+    for table, key, cls, validate in CONSENT_FIXTURES:
+        values = {}
+        for row in rows[table]:
+            data = _decode_consent(row["document"], cls, validate)
+            _require(getattr(data, key) == row[key] and _digest(row["document"]) == row["digest"])
+            if cls in (OfflineConsentDecision, OfflineCapability):
+                total_bounds += len(data.intent.bounds)
+                _require(total_bounds <= MAX_ROWS)
+            values[row[key]] = (data, row)
+        fixtures[table] = values
+    audits = {r["event_id"]: r for r in rows["consent_audit"]}
+    outboxes = {r["outbox_id"]: r for r in rows["consent_outbox"]}
+    history = {r["decision_id"]: r for r in rows["revocations"]}
+    for decision_id, (decision, state) in fixtures["decisions"].items():
+        _integer(state["current_generation"])
+        _require(type(state["revoked"]) is int and state["revoked"] in (0, 1))
+        row = history.pop(decision_id, None)
+        if row is None:
+            _require(state["current_generation"] == decision.generation and state["revoked"] == 0
+                     and state["revocation_id"] is None)
+            continue
+        source = fixtures["revocation_fixtures"].get(row["command_id"])
+        _require(source is not None)
+        command, fixture = source
+        _require((row["document"], row["digest"]) == (fixture["document"], fixture["digest"]))
+        _require(command.decision_id == decision_id and command.grantor_id == decision.grantor_id
+                 and command.expected_generation == decision.generation)
+        generation = min(decision.generation + 1, MAX_INT)
+        _require(row["generation"] == generation == state["current_generation"] and state["revoked"] == 1
+                 and state["revocation_id"] == command.command_id)
+        sample = ClockSample(row["boot_id"], row["utc_ns"], row["boottime_ns"])
+        _clock(sample)
+        _require(type(row["trusted"]) is int and row["trusted"] in (0, 1)
+                 and sample.boot_id == clock["boot_id"] and sample.utc_ns <= clock["utc_ns"]
+                 and sample.boottime_ns <= clock["boottime_ns"])
+        if not row["trusted"]:
+            _require(not clock["trusted"] and sample.utc_ns == clock["utc_ns"] and sample.boottime_ns == clock["boottime_ns"])
+        _id(row["audit_id"])
+        _id(row["outbox_id"])
+        audit = audits.pop(row["audit_id"], None)
+        outbox = outboxes.pop(row["outbox_id"], None)
+        event = _json(_revocation_event(command, decision, row))
+        _require(audit is not None and outbox is not None and audit["decision_id"] == outbox["decision_id"] == decision_id
+                 and audit["event"] == outbox["event"] == event)
+    _require(not any((history, audits, outboxes)))
+
+
 def _validate_state(con):
     """Check the complete WP1A state, including invariants beyond SQLite FKs.
 
@@ -520,7 +759,8 @@ def _validate_state(con):
     """
     tables = ("clock", "security", "windows", "admissions", "tasks", "attempts", "runs",
               "operations", "reservations", "audit", "outbox", "receipt_fixtures", "claims", "inbox", "cursors", "acks",
-              "settlement_fixtures", "settlements", "pool_blocks")
+              "settlement_fixtures", "settlements", "pool_blocks", "principals", "decisions", "capabilities",
+              "revocation_fixtures", "revocations", "consent_audit", "consent_outbox")
     rows = {}
     for table in tables:
         _require(con.execute(f"SELECT count(*) FROM {table}").fetchone()[0] <= MAX_ROWS)
@@ -535,6 +775,7 @@ def _validate_state(con):
     _integer(security["epoch"])
     for flag in (clock["trusted"], security["locked"]):
         _require(type(flag) is int and flag in (0, 1))
+    _validate_consent(rows, clock)
     windows = {}
     for row in rows["windows"]:
         w = WindowLimit(**row)
@@ -1117,7 +1358,11 @@ class Ledger:
     def _seed_offline_fixture(self, *, clock: ClockSample, windows: tuple[WindowLimit, ...],
                               admissions: tuple[OfflineAdmission, ...], security_epoch: int = 1,
                               locked: bool = False, receipts: tuple[OfflineReceipt, ...] = (),
-                              settlements: tuple[OfflineSettlement, ...] = ()) -> None:
+                              settlements: tuple[OfflineSettlement, ...] = (),
+                              principals: tuple[OfflinePrincipal, ...] = (),
+                              decisions: tuple[OfflineConsentDecision, ...] = (),
+                              capabilities: tuple[OfflineCapability, ...] = (),
+                              revocations: tuple[OfflineRevocation, ...] = ()) -> None:
         _clock(clock)
         _integer(security_epoch)
         _boolean(locked)
@@ -1125,6 +1370,18 @@ class Ledger:
         _tuple(admissions, OfflineAdmission)
         _tuple(receipts, OfflineReceipt)
         _tuple(settlements, OfflineSettlement)
+        consent_records = tuple(zip(CONSENT_FIXTURES, (principals, decisions, capabilities, revocations)))
+        consent_bounds = 0
+        for (_, key, cls, validate), records in consent_records:
+            _tuple(records, cls)
+            for record in records:
+                if cls in (OfflineConsentDecision, OfflineCapability):
+                    _require(type(record.intent) is DispatchIntent)
+                    _tuple(record.intent.bounds, ReservationBound, nonempty=True)
+                    consent_bounds += len(record.intent.bounds)
+                    _require(consent_bounds <= MAX_ROWS)
+                validate(record)
+            _require(len({getattr(r, key) for r in records}) == len(records))
         total_usage = 0
         for s in settlements:
             _tuple(s.usage, ReservationBound, nonempty=True)
@@ -1165,6 +1422,85 @@ class Ledger:
             for s in settlements:
                 doc = _json(asdict(s))
                 con.execute("INSERT INTO settlement_fixtures VALUES (?,?,?)", (s.settlement_id, doc, _digest(doc)))
+            for (table, key, cls, _), records in consent_records:
+                for record in records:
+                    doc = _json(asdict(record))
+                    initial = (getattr(record, key), doc, _digest(doc))
+                    if cls is OfflineConsentDecision:
+                        con.execute("INSERT INTO decisions VALUES (?,?,?,?,0,NULL)", (*initial, record.generation))
+                    else:
+                        con.execute(f"INSERT INTO {table} VALUES (?,?,?)", initial)
+
+    def evaluate_offline_consent(self, request: OfflineConsentRequest) -> dict:
+        _consent_request(request)
+        result = {"status": "denied", "request_id": request.request_id, "dispatch_allowed": False}
+        with self._transaction(write=False) as con:
+            p = con.execute("SELECT document FROM principals WHERE principal_id=?", (request.principal_id,)).fetchone()
+            c = con.execute("SELECT document FROM capabilities WHERE capability_id=?", (request.capability_id,)).fetchone()
+            if p is None or c is None:
+                return result
+            principal = _decode_consent(p[0], OfflinePrincipal, _principal)
+            cap = _decode_consent(c[0], OfflineCapability, _capability)
+            d = con.execute("SELECT * FROM decisions WHERE decision_id=?", (cap.decision_id,)).fetchone()
+            if d is None:
+                return result
+            decision = _decode_consent(d["document"], OfflineConsentDecision, _decision)
+            clock = con.execute("SELECT * FROM clock").fetchone()
+            security = con.execute("SELECT * FROM security").fetchone()
+            i = request.intent
+            fields = ("project_id", "task_id", "attempt_id", "run_id", "worker_id", "actor_id", "role")
+            if (clock is not None and security is not None and clock["trusted"] and not security["locked"]
+                    and principal.role != "assistant"
+                    and all(getattr(principal, field) == getattr(i, field) for field in fields)
+                    and principal.provider_id == request.provider_id and principal.model_id == request.model_id
+                    and principal.principal_id == request.principal_id == cap.principal_id == decision.principal_id
+                    and cap.decision_id == decision.decision_id and cap.capability_id == request.capability_id
+                    and decision.intent == cap.intent == i and decision.effect == cap.effect == request.effect
+                    and decision.decision == "Allowed" and set(decision.allowed_layers) == CONSENT_LAYERS
+                    and not d["revoked"] and d["current_generation"] == decision.generation == cap.generation == i.lease_generation < MAX_INT
+                    and security["epoch"] == decision.security_epoch == cap.security_epoch == i.security_epoch
+                    and clock["boot_id"] == decision.boot_id == cap.boot_id
+                    and clock["utc_ns"] < cap.expires_utc_ns <= decision.expires_utc_ns
+                    and clock["boottime_ns"] < cap.expires_boottime_ns <= decision.expires_boottime_ns
+                    and cap.single_use and not cap.delegable):
+                result["status"] = "eligible"
+            return result
+
+    def revoke_offline(self, revocation: OfflineRevocation) -> dict:
+        _revocation(revocation)
+        doc = _json(asdict(revocation))
+        digest = _digest(doc)
+        with self._transaction() as con:
+            old = con.execute("SELECT * FROM revocations WHERE command_id=? OR decision_id=?",
+                              (revocation.command_id, revocation.decision_id)).fetchall()
+            if old:
+                if len(old) == 1 and old[0]["document"] == doc:
+                    return _revocation_response(old[0], "duplicate")
+                raise LedgerConflict("offline ledger conflict")
+            fixture = con.execute("SELECT * FROM revocation_fixtures WHERE command_id=?", (revocation.command_id,)).fetchone()
+            _require(fixture is not None and (fixture["document"], fixture["digest"]) == (doc, digest))
+            state = con.execute("SELECT * FROM decisions WHERE decision_id=?", (revocation.decision_id,)).fetchone()
+            _require(state is not None and not state["revoked"] and state["current_generation"] == revocation.expected_generation)
+            decision = _decode_consent(state["document"], OfflineConsentDecision, _decision)
+            _require(decision.grantor_id == revocation.grantor_id)
+            clock = con.execute("SELECT * FROM clock").fetchone()
+            _require(clock is not None)
+            for table in ("revocations", "consent_audit", "consent_outbox"):
+                _require(con.execute(f"SELECT count(*) FROM {table}").fetchone()[0] < MAX_ROWS)
+            # Saturating terminal generation: even MAX_INT can be narrowed,
+            # never wrapped or made eligible. This is not execution fencing.
+            row = {"command_id": revocation.command_id, "decision_id": revocation.decision_id,
+                   "document": doc, "digest": digest, "generation": min(revocation.expected_generation + 1, MAX_INT),
+                   "boot_id": clock["boot_id"], "utc_ns": clock["utc_ns"], "boottime_ns": clock["boottime_ns"],
+                   "trusted": clock["trusted"], "audit_id": uuid4().hex, "outbox_id": uuid4().hex}
+            event = _json(_revocation_event(revocation, decision, row))
+            with _mutation(con):
+                _require(con.execute("INSERT INTO consent_audit VALUES (?,?,?)", (row["audit_id"], revocation.decision_id, event)).rowcount == 1)
+                _require(con.execute("INSERT INTO consent_outbox VALUES (?,?,?)", (row["outbox_id"], revocation.decision_id, event)).rowcount == 1)
+                _require(con.execute("INSERT INTO revocations VALUES (?,?,?,?,?,?,?,?,?,?,?)", tuple(row.values())).rowcount == 1)
+                _require(con.execute("UPDATE decisions SET current_generation=?,revoked=1,revocation_id=? WHERE decision_id=? AND revoked=0",
+                                     (row["generation"], revocation.command_id, revocation.decision_id)).rowcount == 1)
+                return _revocation_response(row, "revoked")
 
     def _observe_offline_clock(self, sample: ClockSample) -> None:
         _clock(sample)
@@ -1392,6 +1728,24 @@ class Ledger:
                 result[table] = _rows(con, table, order)
             result["receipt_fixtures"] = [dict(r) for r in con.execute("SELECT event_id,digest FROM receipt_fixtures ORDER BY event_id")]
             result["settlement_fixtures"] = [dict(r) for r in con.execute("SELECT settlement_id,digest FROM settlement_fixtures ORDER BY settlement_id")]
+            for table, key, _, _ in CONSENT_FIXTURES:
+                if table == "revocation_fixtures":
+                    result[table] = [dict(r) for r in con.execute("SELECT command_id,digest FROM revocation_fixtures ORDER BY command_id")]
+                    continue
+                result[table] = _rows(con, table, key)
+                for row in result[table]:
+                    row.update(json.loads(row.pop("document")))
+                    if table == "decisions":
+                        row["revoked"] = bool(row["revoked"])
+            result["revocations"] = _rows(con, "revocations", "command_id")
+            for row in result["revocations"]:
+                row.update(json.loads(row.pop("document")))
+                row["trusted"] = bool(row["trusted"])
+            for table, key in (("consent_audit", "event_id"), ("consent_outbox", "outbox_id")):
+                result[table] = _rows(con, table, key)
+                for row in result[table]:
+                    row.update(json.loads(row.pop("event")))
+                    row["audit_id"] = row["event_id"]
             for table in ("clock", "security"):
                 row = con.execute(f"SELECT * FROM {table}").fetchone()
                 result[table] = dict(row) if row else None
