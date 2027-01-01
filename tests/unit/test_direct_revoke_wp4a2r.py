@@ -130,7 +130,7 @@ class DirectRevocationTest(unittest.TestCase):
         path = directory / "before.db"
         binding = OfflineCheckpointBinding("a" * 40, "b" * 64, "2027-01-02.1", "2027-01-02.1", "p", "c")
         manifest = self.ledger.create_offline_checkpoint(path, "checkpoint", binding)
-        self.assertEqual(manifest.schema_version, 10)
+        self.assertEqual(manifest.schema_version, 11)
         connect = sqlite3.connect
         class AfterCommit(sqlite3.Connection):
             def commit(self):
