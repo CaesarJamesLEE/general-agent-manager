@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import time
 from uuid import uuid4
 
 from . import REVISION
@@ -126,11 +127,37 @@ class OfflineSettlement:
     usage: tuple[ReservationBound, ...]
 
 
+@dataclass(frozen=True)
+class OfflineCheckpointBinding:
+    commit: str
+    settings_digest: str
+    requirement_revision: str
+    acceptance_revision: str
+    policy_revision: str
+    consent_revision: str
+
+
+@dataclass(frozen=True)
+class OfflineCheckpointManifest:
+    checkpoint_id: str
+    workspace: str
+    source_db_path: str
+    backup_path: str
+    schema_version: int
+    authority_kind: str
+    binding: OfflineCheckpointBinding
+    backup_sha256: str
+    state_sha256: str
+    size_bytes: int
+
+
 APP_ID = int.from_bytes(b"GAML", "big")
 SCHEMA_VERSION = 3
 MAX_INT = (1 << 63) - 1
 MAX_STATE = 64 * 1024 * 1024
 MAX_ROWS = 4096
+CHECKPOINT_SCHEMA = "CREATE TABLE checkpoint_metadata (singleton INTEGER PRIMARY KEY CHECK(singleton=1), document TEXT NOT NULL)"
+CHECKPOINT_TIMEOUT = 5.0
 OUTCOMES = {"unknown", "confirmed-succeeded", "confirmed-failed", "confirmed-not-started"}
 MANAGERS = {"general-manager", "project-manager"}
 ROLES = MANAGERS | {"researcher", "tester", "coder", "reviewer", "assistant"}
@@ -659,6 +686,181 @@ def _validate_state(con):
     _require(used == {aid for aid, (_, consumed) in admissions.items() if consumed})
 
 
+def _checkpoint_binding(binding):
+    _require(type(binding) is OfflineCheckpointBinding)
+    _hex(binding.commit, (40, 64))
+    _hex(binding.settings_digest, (64,))
+    for rev in (binding.requirement_revision, binding.acceptance_revision, binding.policy_revision, binding.consent_revision):
+        _ascii(rev)
+    _require(binding.requirement_revision == binding.acceptance_revision == REVISION)
+
+
+def _checkpoint_path_value(value):
+    _require(type(value) is str or isinstance(value, Path))
+    raw = str(value)
+    _require(raw and len(raw.encode("utf-8")) <= 4096 and all(ord(c) >= 32 and not 127 <= ord(c) <= 159 for c in raw))
+    path = checked(value)
+    _require(len(str(path).encode("utf-8")) <= 4096)
+    return path
+
+
+def _checkpoint_manifest(expected):
+    _require(type(expected) is OfflineCheckpointManifest)
+    _id(expected.checkpoint_id)
+    _require(type(expected.schema_version) is int and expected.schema_version == SCHEMA_VERSION)
+    _require(type(expected.authority_kind) is str and expected.authority_kind == "offline-synthetic")
+    for path in (expected.workspace, expected.source_db_path, expected.backup_path):
+        _require(type(path) is str and str(_checkpoint_path_value(path)) == path)
+    _checkpoint_binding(expected.binding)
+    _hex(expected.backup_sha256, (64,))
+    _hex(expected.state_sha256, (64,))
+    _integer(expected.size_bytes)
+    _require(0 < expected.size_bytes <= MAX_STATE)
+
+
+def _checkpoint_metadata(checkpoint_id, workspace, source, backup, binding, state_digest):
+    return {"checkpoint_id": checkpoint_id, "workspace": str(workspace), "source_db_path": str(source),
+            "backup_path": str(backup), "schema_version": SCHEMA_VERSION, "authority_kind": "offline-synthetic",
+            "binding": asdict(binding), "state_sha256": state_digest}
+
+
+def _remaining(deadline):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise LedgerStorageError("offline checkpoint storage failed")
+    return seconds
+
+
+@contextmanager
+def _checkpoint_errors():
+    try:
+        yield
+    except (ValueError, TypeError, KeyError, RecursionError, UnicodeError):
+        raise LedgerRejected("offline checkpoint rejected") from None
+    except sqlite3.Error as exc:
+        code = getattr(exc, "sqlite_errorcode", None)
+        if type(code) is int and code & 255 in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+            raise LedgerRejected("offline checkpoint rejected") from None
+        raise LedgerStorageError("offline checkpoint storage failed") from None
+    except OSError:
+        raise LedgerStorageError("offline checkpoint storage failed") from None
+
+
+def _private_stat(info, *, links=1):
+    _require(stat.S_ISREG(info.st_mode) and info.st_nlink == links and info.st_uid == os.geteuid()
+             and stat.S_IMODE(info.st_mode) == 0o600)
+
+
+def _inode(info):
+    return (info.st_dev, info.st_ino)
+
+
+def _checkpoint_sidecars(path):
+    for suffix in ("-journal", "-wal", "-shm"):
+        _require(absent(Path(str(path) + suffix)))
+
+
+def _checkpoint_file(path, deadline, identity=None):
+    _require(not absent(path))
+    info = path.lstat()
+    _private_stat(info)
+    _require(0 < info.st_size <= MAX_STATE and (identity is None or _inode(info) == identity))
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        _private_stat(opened)
+        _require(_inode(opened) == _inode(info) and opened.st_size == info.st_size)
+        digest = hashlib.sha256()
+        header = stream.read(100)
+        _require(header.startswith(b"SQLite format 3\0") and header[18:20] == b"\1\1"
+                 and int.from_bytes(header[68:72], "big") == APP_ID and int.from_bytes(header[60:64], "big") == SCHEMA_VERSION)
+        digest.update(header)
+        size = len(header)
+        while True:
+            _remaining(deadline)
+            part = stream.read(1024 * 1024)
+            if not part:
+                break
+            size += len(part)
+            _require(size <= MAX_STATE)
+            digest.update(part)
+        final = os.fstat(stream.fileno())
+        _private_stat(final)
+        _require(_inode(final) == _inode(info) and size == info.st_size == final.st_size)
+    _require(_inode(path.lstat()) == _inode(info))
+    _checkpoint_sidecars(path)
+    return digest.hexdigest(), size
+
+
+def _checkpoint_connect(path, deadline, *, write=False):
+    return sqlite3.connect(path.as_uri() + ("?mode=rw" if write else "?mode=ro"), uri=True,
+                           timeout=min(_remaining(deadline), 0.25))
+
+
+def _checkpoint_config(con, deadline):
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys=ON")
+    con.execute("PRAGMA trusted_schema=OFF")
+    con.execute("PRAGMA temp_store=MEMORY")
+    _require(con.execute("PRAGMA foreign_keys").fetchone()[0] == 1)
+    _require(con.execute("PRAGMA trusted_schema").fetchone()[0] == 0)
+    con.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+
+
+def _checkpoint_pages(con):
+    page_size = con.execute("PRAGMA page_size").fetchone()[0]
+    count = con.execute("PRAGMA page_count").fetchone()[0]
+    _require(type(page_size) is int and page_size > 0 and type(count) is int and 0 <= count <= MAX_STATE // page_size)
+    return page_size
+
+
+def _checkpoint_validate(con, workspace, source, deadline, metadata=None):
+    _remaining(deadline)
+    _checkpoint_pages(con)
+    _require(con.execute("PRAGMA application_id").fetchone()[0] == APP_ID)
+    _require(con.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION)
+    expected = SCHEMA + ((CHECKPOINT_SCHEMA,) if metadata is not None else ())
+    _require(tuple(r[0] for r in con.execute("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY rowid")) == expected)
+    _require([tuple(r) for r in con.execute("SELECT * FROM scope")] == [(str(workspace), str(source), "offline-synthetic")])
+    _require([tuple(r) for r in con.execute("PRAGMA integrity_check")] == [("ok",)])
+    _require(con.execute("PRAGMA foreign_key_check").fetchone() is None)
+    if metadata is not None:
+        _require([tuple(r) for r in con.execute("SELECT * FROM checkpoint_metadata")] == [(1, _json(metadata))])
+    _validate_state(con)
+    _remaining(deadline)
+
+
+def _checkpoint_digest(con, deadline):
+    """Canonical, logical SQL state, excluding the artifact-only metadata."""
+    digest = hashlib.sha256()
+    tables = [r[0] for r in con.execute("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")
+              if r[0] != "checkpoint_metadata"]
+    for table in tables:
+        cur = con.execute(f'SELECT * FROM "{table}"')  # Exact schema validated before reaching this query.
+        digest.update((_json([table, [d[0] for d in cur.description]]) + "\n").encode())
+        rows = []
+        for row in cur:
+            _remaining(deadline)
+            rows.append(_json(tuple(row)))
+            _require(len(rows) <= MAX_ROWS)
+        for row in sorted(rows):
+            _remaining(deadline)
+            digest.update((row + "\n").encode())
+    return digest.hexdigest()
+
+
+def _checkpoint_blockers(con):
+    blockers = set()
+    if con.execute("SELECT 1 FROM security WHERE locked=1").fetchone():
+        blockers.add("security-locked")
+    if con.execute("SELECT 1 FROM clock WHERE trusted=0").fetchone():
+        blockers.add("clock-untrusted")
+    if con.execute("SELECT 1 FROM operations AS o LEFT JOIN settlements AS s ON o.settlement_id=s.settlement_id WHERE s.outcome IS NULL OR s.outcome!='settled'").fetchone():
+        blockers.add("unsettled-operation")
+    if con.execute("SELECT 1 FROM pool_blocks LIMIT 1").fetchone():
+        blockers.add("pool-overrun")
+    return blockers
+
+
 class Ledger:
     """A local offline-synthetic ledger, with no capability to execute effects."""
 
@@ -718,6 +920,154 @@ class Ledger:
         _require(header.startswith(b"SQLite format 3\0") and header[18:20] == b"\1\1"
                  and int.from_bytes(header[68:72], "big") == APP_ID
                  and int.from_bytes(header[60:64], "big") == SCHEMA_VERSION)
+
+    def _checkpoint_destination(self, value, *, create):
+        path = _checkpoint_path_value(value)
+        _require(_checkpoint_path_value(self.workspace) == self.workspace and _checkpoint_path_value(self.db) == self.db)
+        _require(path.is_relative_to(self.workspace) and path != self.workspace
+                 and path.parent not in {self.workspace, self.db.parent}
+                 and ".git" not in path.relative_to(self.workspace).parts
+                 and not path.name.endswith(("-wal", "-shm", "-journal")))
+        parent = self.workspace
+        for part in path.relative_to(self.workspace).parts:
+            _require(not absent(parent))
+            info = parent.lstat()
+            _require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+                     and not info.st_mode & 0o022 and absent(parent / ".git"))
+            if parent == path.parent:
+                _require(stat.S_IMODE(info.st_mode) == 0o700)
+            parent /= part
+        _checkpoint_sidecars(path)
+        if absent(path):
+            _require(create)
+        else:
+            _private_stat(path.lstat())
+            if create:
+                raise LedgerConflict("offline checkpoint conflict")
+        return path
+
+    @contextmanager
+    def _checkpoint_live(self, deadline):
+        self._check_path()
+        with closing(_checkpoint_connect(self.db, deadline)) as con:
+            _checkpoint_config(con, deadline)
+            con.execute("BEGIN")
+            # Force the first read now, pinning the same read transaction used
+            # for validation, state digest, and SQLite's backup source.
+            con.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+            _checkpoint_validate(con, self.workspace, self.db, deadline)
+            yield con
+
+    def create_offline_checkpoint(self, backup_path: str | Path, checkpoint_id: str,
+                                  binding: OfflineCheckpointBinding) -> OfflineCheckpointManifest:
+        deadline = time.monotonic() + CHECKPOINT_TIMEOUT
+        with _checkpoint_errors():
+            _id(checkpoint_id)
+            _checkpoint_binding(binding)
+            path = self._checkpoint_destination(backup_path, create=True)
+            temp = path.parent / (".checkpoint-" + uuid4().hex + ".tmp")
+            identity = None
+            fd = None
+            try:
+                with self._checkpoint_live(deadline) as source:
+                    state_digest = _checkpoint_digest(source, deadline)
+                    metadata = _checkpoint_metadata(checkpoint_id, self.workspace, self.db, path, binding, state_digest)
+                    # Only this exclusively created sibling is writable.
+                    _checkpoint_sidecars(temp)
+                    fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+                    identity = _inode(os.fstat(fd))
+                    os.fchmod(fd, 0o600)
+                    _private_stat(os.fstat(fd))
+                    _require(_inode(temp.lstat()) == identity and os.fstat(fd).st_size == 0)
+                    with closing(_checkpoint_connect(temp, deadline, write=True)) as target:
+                        _checkpoint_config(target, deadline)
+                        def progress(status, remaining, total):
+                            _remaining(deadline)
+                            if status not in (sqlite3.SQLITE_OK, sqlite3.SQLITE_DONE, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                                raise LedgerStorageError("offline checkpoint storage failed")
+                            if total < 0 or total > MAX_STATE // _checkpoint_pages_size:
+                                raise LedgerStorageError("offline checkpoint storage failed")
+
+                        _checkpoint_pages_size = _checkpoint_pages(source)
+                        # A real SQLite backup API call, never a raw live copy.
+                        try:
+                            source.backup(target, pages=64, progress=progress, sleep=0.02)
+                        except Exception:
+                            raise LedgerStorageError("offline checkpoint storage failed") from None
+                        _remaining(deadline)
+                        _require(target.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete")
+                        page_size = _checkpoint_pages(target)
+                        target.execute(f"PRAGMA max_page_count={MAX_STATE // page_size}")
+                        _checkpoint_validate(target, self.workspace, self.db, deadline)
+                        _require(_checkpoint_digest(target, deadline) == state_digest)
+                        with target:
+                            target.execute(CHECKPOINT_SCHEMA)
+                            target.execute("INSERT INTO checkpoint_metadata VALUES (1,?)", (_json(metadata),))
+                        _checkpoint_validate(target, self.workspace, self.db, deadline, metadata)
+                        _require(_checkpoint_digest(target, deadline) == state_digest)
+                _private_stat(os.fstat(fd))
+                _require(_inode(temp.lstat()) == identity)
+                os.fsync(fd)
+                backup_digest, size = _checkpoint_file(temp, deadline, identity)
+                # Last prepublication path validation; os.link alone decides
+                # the atomic no-overwrite race, not an exists() precheck.
+                self._checkpoint_destination(path, create=True)
+                _remaining(deadline)
+                try:
+                    os.link(temp, path, follow_symlinks=False)
+                except FileExistsError:
+                    raise LedgerConflict("offline checkpoint conflict") from None
+                # From now on, any error is ambiguous publication, never a
+                # reason to remove the destination or retry it automatically.
+                try:
+                    published = path.lstat()
+                    _private_stat(published, links=2)
+                    _require(_inode(published) == identity == _inode(temp.lstat()))
+                    temp.unlink()
+                    identity = None
+                    parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    try:
+                        os.fsync(parent_fd)
+                    finally:
+                        os.close(parent_fd)
+                    _require(_checkpoint_file(path, deadline, _inode(published)) == (backup_digest, size))
+                except Exception:
+                    raise LedgerStorageError("offline checkpoint storage failed") from None
+                return OfflineCheckpointManifest(checkpoint_id, str(self.workspace), str(self.db), str(path),
+                                                 SCHEMA_VERSION, "offline-synthetic", binding, backup_digest, state_digest, size)
+            finally:
+                if fd is not None:
+                    os.close(fd)
+                if identity is not None and not absent(temp):
+                    if _inode(temp.lstat()) != identity:
+                        raise LedgerStorageError("offline checkpoint storage failed")
+                    temp.unlink()
+
+    def verify_offline_checkpoint(self, backup_path: str | Path, expected: OfflineCheckpointManifest) -> dict:
+        deadline = time.monotonic() + CHECKPOINT_TIMEOUT
+        with _checkpoint_errors():
+            _checkpoint_manifest(expected)
+            path = self._checkpoint_destination(backup_path, create=False)
+            _require((str(self.workspace), str(self.db), str(path)) == (expected.workspace, expected.source_db_path, expected.backup_path))
+            metadata = _checkpoint_metadata(expected.checkpoint_id, self.workspace, self.db, path, expected.binding, expected.state_sha256)
+            _require(_checkpoint_file(path, deadline) == (expected.backup_sha256, expected.size_bytes))
+            with closing(_checkpoint_connect(path, deadline)) as backup:
+                _checkpoint_config(backup, deadline)
+                backup.execute("BEGIN")
+                backup.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+                _checkpoint_validate(backup, self.workspace, self.db, deadline, metadata)
+                _require(_checkpoint_digest(backup, deadline) == expected.state_sha256)
+                blockers = _checkpoint_blockers(backup)
+            _require(_checkpoint_file(path, deadline) == (expected.backup_sha256, expected.size_bytes))
+            with self._checkpoint_live(deadline) as live:
+                live_matches = _checkpoint_digest(live, deadline) == expected.state_sha256
+                blockers |= _checkpoint_blockers(live)
+            if not live_matches:
+                blockers.add("live-state-diverged")
+            _remaining(deadline)
+            return {"checkpoint_id": expected.checkpoint_id, "backup_valid": True, "live_matches": live_matches,
+                    "status": "blocked" if blockers else "verified", "blockers": sorted(blockers),
+                    "recovery_allowed": False, "dispatch_allowed": False}
 
     @contextmanager
     def _transaction(self, *, create=False, write=True):
