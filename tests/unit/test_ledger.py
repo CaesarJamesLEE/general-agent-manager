@@ -168,6 +168,42 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(before, self.ledger.snapshot())
         self.assertEqual(self.ledger.prepare(i, "grant-one")["status"], "prepared")
 
+    def test_durable_write_failure_classification(self):
+        i = intent()
+        self.seed(admission(i))
+        connect = sqlite3.connect
+        before = self.ledger.snapshot()
+        raw = self.db.read_bytes()
+        # Each simulated transport fault happens after earlier mutations.
+        # Even an incomplete write that reports no SQL error must roll back.
+        for failure in ("exception", "incomplete", "commit"):
+            with self.subTest(failure=failure):
+                class Failure(sqlite3.Connection):
+                    def execute(self, sql, parameters=()):
+                        if sql.startswith("INSERT INTO outbox"):
+                            if failure == "exception":
+                                raise ValueError("synthetic write failure")
+                            if failure == "incomplete":
+                                return super().execute("SELECT 1")
+                        return super().execute(sql, parameters)
+
+                    def commit(self):
+                        if failure == "commit":
+                            raise ValueError("synthetic commit failure")
+                        return super().commit()
+
+                def failing(*args, **kwargs):
+                    return connect(*args, **kwargs, factory=Failure)
+
+                with patch("gam.ledger.sqlite3.connect", failing), self.assertRaises(LedgerStorageError):
+                    self.ledger.prepare(i, "grant-one")
+                self.assertEqual(before, self.ledger.snapshot())
+                self.assertEqual(raw, self.db.read_bytes())
+        # Malformed and unauthorized requests remain policy denials.
+        self.denied(i, "unknown")
+        self.denied(replace(i, operation_id="bad/id"))
+        self.assertEqual(self.ledger.prepare(i, "grant-one")["status"], "prepared")
+
     def test_path_and_database_denials(self):
         with self.assertRaises(LedgerRejected):
             Ledger(self.workspace, self.db, initialize=True)

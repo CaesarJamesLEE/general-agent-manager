@@ -433,6 +433,13 @@ class Ledger:
                         _require(con.execute("PRAGMA foreign_key_check").fetchone() is None)
                         _validate_state(con)
                     yield con
+                    if write:
+                        # Explicitly separate durability failures from rejection
+                        # of the request, including failures at commit itself.
+                        try:
+                            con.commit()
+                        except Exception:
+                            raise LedgerStorageError("offline ledger storage failed") from None
         except (ValueError, TypeError, KeyError, RecursionError):
             raise LedgerRejected("offline ledger rejected") from None
         except (sqlite3.Error, OSError):
@@ -527,21 +534,32 @@ class Ledger:
                 if worker:
                     _require(w["worker_spent"] + workers + bound.amount <= w["cap"] - w["manager_reserve"])
             _require(con.execute("SELECT COUNT(*) FROM operations").fetchone()[0] < MAX_ROWS)
-            con.execute("UPDATE admissions SET used=1 WHERE admission_id=?", (admission_id,))
-            con.execute("INSERT INTO tasks VALUES (?,?,?,?,?)", (*scope, "prepared", intent.requirement_revision, intent.acceptance_revision))
-            con.execute("INSERT INTO attempts VALUES (?,?,?,?,?,?,?,?)", (*scope, intent.attempt_id,
-                        f"agents/{intent.task_id}/{intent.attempt_id}", "prepared", intent.base_commit, intent.candidate_commit, intent.test_digest))
-            con.execute("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?)", (intent.run_id, *scope, intent.attempt_id,
-                        intent.worker_id, intent.actor_id, intent.role, "prepared", intent.lease_generation, intent.security_epoch))
-            con.execute("INSERT INTO operations VALUES (?,?,?,?,?,?,?,?,?)", (intent.operation_id, *scope,
-                        intent.idempotency_key, admission_id, intent.run_id, document, digest, "prepared"))
-            for bound in intent.bounds:
-                con.execute("INSERT INTO reservations VALUES (?,?,?,?,?)", (uuid4().hex, intent.operation_id, bound.window_id, bound.amount, worker))
-            eid = uuid4().hex
-            event = _event(intent, admission_id, clock, eid)
-            con.execute("INSERT INTO audit VALUES (?,?,?)", (eid, intent.operation_id, _json(event)))
-            con.execute("INSERT INTO outbox VALUES (?,?,?)", (uuid4().hex, intent.operation_id, _json(event)))
-            return self._receipt(con, intent, "prepared")
+            # All policy, quota and conflict checks precede this boundary.
+            # Any failure during persistence is a storage failure, not a
+            # policy denial. The enclosing transaction rolls back every row.
+            try:
+                return self._persist_prepared(con, intent, admission_id, document, digest, clock, worker)
+            except Exception:
+                raise LedgerStorageError("offline ledger storage failed") from None
+
+    def _persist_prepared(self, con, intent, admission_id, document, digest, clock, worker):
+        scope = (intent.project_id, intent.task_id)
+        con.execute("UPDATE admissions SET used=1 WHERE admission_id=?", (admission_id,))
+        con.execute("INSERT INTO tasks VALUES (?,?,?,?,?)", (*scope, "prepared", intent.requirement_revision, intent.acceptance_revision))
+        con.execute("INSERT INTO attempts VALUES (?,?,?,?,?,?,?,?)", (*scope, intent.attempt_id,
+                    f"agents/{intent.task_id}/{intent.attempt_id}", "prepared", intent.base_commit, intent.candidate_commit, intent.test_digest))
+        con.execute("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?)", (intent.run_id, *scope, intent.attempt_id,
+                    intent.worker_id, intent.actor_id, intent.role, "prepared", intent.lease_generation, intent.security_epoch))
+        con.execute("INSERT INTO operations VALUES (?,?,?,?,?,?,?,?,?)", (intent.operation_id, *scope,
+                    intent.idempotency_key, admission_id, intent.run_id, document, digest, "prepared"))
+        for bound in intent.bounds:
+            con.execute("INSERT INTO reservations VALUES (?,?,?,?,?)", (uuid4().hex, intent.operation_id, bound.window_id, bound.amount, worker))
+        eid = uuid4().hex
+        event = _event(intent, admission_id, clock, eid)
+        con.execute("INSERT INTO audit VALUES (?,?,?)", (eid, intent.operation_id, _json(event)))
+        con.execute("INSERT INTO outbox VALUES (?,?,?)", (uuid4().hex, intent.operation_id, _json(event)))
+        _validate_state(con)
+        return self._receipt(con, intent, "prepared")
 
     @staticmethod
     def _reserved(con, window_id):
