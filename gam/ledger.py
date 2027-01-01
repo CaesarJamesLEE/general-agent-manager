@@ -117,8 +117,17 @@ class OfflineReceipt:
     evidence_digest: str
 
 
+@dataclass(frozen=True)
+class OfflineSettlement:
+    settlement_id: str
+    operation_id: str
+    receipt_event_id: str
+    evidence_digest: str
+    usage: tuple[ReservationBound, ...]
+
+
 APP_ID = int.from_bytes(b"GAML", "big")
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 MAX_INT = (1 << 63) - 1
 MAX_STATE = 64 * 1024 * 1024
 MAX_ROWS = 4096
@@ -146,7 +155,7 @@ SCHEMA = (
     f"CREATE TABLE tasks (project_id TEXT NOT NULL, task_id TEXT NOT NULL, {STATUS}, requirement_revision TEXT NOT NULL, acceptance_revision TEXT NOT NULL, PRIMARY KEY(project_id,task_id))",
     f"CREATE TABLE attempts (project_id TEXT NOT NULL, task_id TEXT NOT NULL, attempt_id TEXT NOT NULL, branch TEXT NOT NULL, {STATUS}, base_commit TEXT NOT NULL, candidate_commit TEXT NOT NULL, test_digest TEXT NOT NULL, PRIMARY KEY(project_id,task_id,attempt_id), FOREIGN KEY(project_id,task_id) REFERENCES tasks(project_id,task_id))",
     f"CREATE TABLE runs (run_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT NOT NULL, attempt_id TEXT NOT NULL, worker_id TEXT NOT NULL, actor_id TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ({ROLE_VALUES})), {STATUS}, {_uint_column('lease_generation')}, {_uint_column('security_epoch')}, FOREIGN KEY(project_id,task_id,attempt_id) REFERENCES attempts(project_id,task_id,attempt_id))",
-    "CREATE TABLE operations (operation_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, admission_id TEXT UNIQUE NOT NULL REFERENCES admissions(admission_id), run_id TEXT UNIQUE NOT NULL REFERENCES runs(run_id), intent TEXT NOT NULL, intent_digest TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('prepared','claimed')), UNIQUE(project_id,task_id,idempotency_key))",
+    "CREATE TABLE operations (operation_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, admission_id TEXT UNIQUE NOT NULL REFERENCES admissions(admission_id), run_id TEXT UNIQUE NOT NULL REFERENCES runs(run_id), intent TEXT NOT NULL, intent_digest TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('prepared','claimed')), settlement_id TEXT UNIQUE REFERENCES settlements(settlement_id), UNIQUE(project_id,task_id,idempotency_key))",
     f"CREATE TABLE reservations (reservation_id TEXT PRIMARY KEY, operation_id TEXT NOT NULL REFERENCES operations(operation_id), window_id TEXT NOT NULL REFERENCES windows(window_id), {_uint_column('amount')}, {_bool_column('is_worker')}, UNIQUE(operation_id,window_id))",
     "CREATE TABLE audit (event_id TEXT PRIMARY KEY, operation_id TEXT NOT NULL REFERENCES operations(operation_id), event TEXT NOT NULL)",
     "CREATE TABLE outbox (outbox_id TEXT PRIMARY KEY, operation_id TEXT NOT NULL REFERENCES operations(operation_id), event TEXT NOT NULL, delivery_status TEXT NOT NULL DEFAULT 'pending' CHECK(delivery_status IN ('pending','delivered')), ack_id TEXT UNIQUE REFERENCES acks(ack_id), CHECK((delivery_status='pending' AND ack_id IS NULL) OR (delivery_status='delivered' AND ack_id IS NOT NULL)))",
@@ -155,6 +164,9 @@ SCHEMA = (
     f"CREATE TABLE inbox (event_id TEXT PRIMARY KEY REFERENCES receipt_fixtures(event_id), operation_id TEXT NOT NULL REFERENCES operations(operation_id), source TEXT NOT NULL, run_id TEXT NOT NULL, source_event_id TEXT NOT NULL, {_uint_column('sequence')}, document TEXT NOT NULL, digest TEXT NOT NULL, audit_id TEXT UNIQUE NOT NULL REFERENCES audit(event_id), outbox_id TEXT UNIQUE NOT NULL REFERENCES outbox(outbox_id), UNIQUE(source,run_id,source_event_id), UNIQUE(source,run_id,sequence), CHECK(sequence>0))",
     f"CREATE TABLE cursors (source TEXT NOT NULL, run_id TEXT NOT NULL, operation_id TEXT UNIQUE NOT NULL REFERENCES operations(operation_id), {_uint_column('sequence')}, event_id TEXT UNIQUE NOT NULL REFERENCES inbox(event_id), PRIMARY KEY(source,run_id), CHECK(sequence>0))",
     "CREATE TABLE acks (ack_id TEXT PRIMARY KEY, outbox_id TEXT UNIQUE NOT NULL REFERENCES outbox(outbox_id))",
+    "CREATE TABLE settlement_fixtures (settlement_id TEXT PRIMARY KEY, document TEXT NOT NULL, digest TEXT NOT NULL)",
+    f"CREATE TABLE settlements (settlement_id TEXT PRIMARY KEY REFERENCES settlement_fixtures(settlement_id), operation_id TEXT UNIQUE NOT NULL REFERENCES operations(operation_id), receipt_event_id TEXT UNIQUE NOT NULL REFERENCES inbox(event_id), document TEXT NOT NULL, digest TEXT NOT NULL, outcome TEXT NOT NULL CHECK(outcome IN ('settled','overrun')), {_uint_column('ordinal')} UNIQUE CHECK(ordinal>0), audit_id TEXT UNIQUE NOT NULL REFERENCES audit(event_id), outbox_id TEXT UNIQUE NOT NULL REFERENCES outbox(outbox_id))",
+    "CREATE TABLE pool_blocks (pool_id TEXT PRIMARY KEY, settlement_id TEXT UNIQUE NOT NULL REFERENCES settlements(settlement_id))",
 )
 
 
@@ -288,6 +300,29 @@ def _digest(document):
     return hashlib.sha256(document.encode()).hexdigest()
 
 
+def _offline_settlement(s):
+    _require(type(s) is OfflineSettlement)
+    for key in ("settlement_id", "operation_id", "receipt_event_id"):
+        _id(getattr(s, key))
+    _hex(s.evidence_digest, (64,))
+    _tuple(s.usage, ReservationBound, nonempty=True)
+    for bound in s.usage:
+        _id(bound.window_id)
+        _integer(bound.amount)
+    _require(len({b.window_id for b in s.usage}) == len(s.usage))
+
+
+def _decode_settlement(document):
+    _require(type(document) is str and len(document) <= MAX_STATE)
+    data = json.loads(document)
+    _require(type(data) is dict and type(data.get("usage")) is list and len(data["usage"]) <= MAX_ROWS)
+    data["usage"] = tuple(ReservationBound(**b) for b in data["usage"])
+    s = OfflineSettlement(**data)
+    _offline_settlement(s)
+    _require(_json(asdict(s)) == document)
+    return s
+
+
 def _rows(con, table, order):
     return [dict(row) for row in con.execute(f"SELECT * FROM {table} ORDER BY {order}")]
 
@@ -311,6 +346,63 @@ def _result_event(i, aid, claim, receipt, audit_id):
             "source": receipt.source, "sequence": receipt.sequence, "external_ref": receipt.external_ref,
             "outcome": receipt.outcome, "evidence_digest": receipt.evidence_digest,
             "observed_utc_ns": receipt.observed_utc_ns, "observed_boottime_ns": receipt.observed_boottime_ns}
+
+
+def _settlement_outcome(s, i, receipt):
+    _require(s.operation_id == i.operation_id and s.receipt_event_id == receipt.event_id
+             and receipt.outcome != "unknown")
+    _receipt_identity(receipt, i)
+    bounds = {b.window_id: b.amount for b in i.bounds}
+    _require(set(bounds) == {b.window_id for b in s.usage})
+    if receipt.outcome == "confirmed-not-started":
+        _require(all(b.amount == 0 for b in s.usage))
+    return "overrun" if any(b.amount > bounds[b.window_id] for b in s.usage) else "settled"
+
+
+def _settlement_event(i, aid, claim, receipt, s, outcome, row):
+    return {**_result_event(i, aid, claim, receipt, row["audit_id"]),
+            "event_type": "dispatch." + outcome, "outcome": outcome,
+            "settlement_id": s.settlement_id, "receipt_outcome": receipt.outcome,
+            "receipt_evidence_digest": receipt.evidence_digest, "evidence_digest": s.evidence_digest,
+            "usage": asdict(s)["usage"], "settlement_ordinal": row["ordinal"]}
+
+
+def _settlement_response(row, status):
+    return {"status": status, "operation_id": row["operation_id"], "settlement_id": row["settlement_id"],
+            "receipt_event_id": row["receipt_event_id"], "audit_id": row["audit_id"],
+            "outbox_id": row["outbox_id"], "outcome": row["outcome"], "dispatch_allowed": False}
+
+
+def _accounting(windows, reservations, settlements):
+    """Project exact Python integers; SQLite stores only original bounded amounts."""
+    values = {}
+    for w in windows:
+        values[w["window_id"]] = {"spent": w["spent"], "worker_spent": w["worker_spent"],
+                                  "reserved_total": 0, "reserved_worker": 0, "observed_overrun_total": 0,
+                                  "observed_overrun_worker": 0, "has_reservation": False, "has_worker": False}
+    settled = {r["operation_id"]: (r["outcome"], {b.window_id: b.amount for b in _decode_settlement(r["document"]).usage})
+               for r in settlements}
+    for r in reservations:
+        totals = values[r["window_id"]]
+        worker = r["is_worker"]
+        outcome, amounts = settled.get(r["operation_id"], (None, {}))
+        totals["has_reservation"] = True
+        totals["has_worker"] |= bool(worker)
+        if outcome == "settled":
+            actual = amounts[r["window_id"]]
+            totals["spent"] += actual
+            totals["worker_spent"] += actual * worker
+        else:
+            totals["reserved_total"] += r["amount"]
+            totals["reserved_worker"] += r["amount"] * worker
+            if outcome == "overrun":
+                actual = amounts[r["window_id"]]
+                totals["observed_overrun_total"] += actual
+                totals["observed_overrun_worker"] += actual * worker
+    for totals in values.values():
+        totals["observed_spent_total"] = totals["spent"] + totals["observed_overrun_total"]
+        totals["observed_spent_worker"] = totals["worker_spent"] + totals["observed_overrun_worker"]
+    return values
 
 
 def _receipt_identity(r, i):
@@ -400,7 +492,8 @@ def _validate_state(con):
     No receipt or new reservation is safe on a partially persisted history.
     """
     tables = ("clock", "security", "windows", "admissions", "tasks", "attempts", "runs",
-              "operations", "reservations", "audit", "outbox", "receipt_fixtures", "claims", "inbox", "cursors", "acks")
+              "operations", "reservations", "audit", "outbox", "receipt_fixtures", "claims", "inbox", "cursors", "acks",
+              "settlement_fixtures", "settlements", "pool_blocks")
     rows = {}
     for table in tables:
         _require(con.execute(f"SELECT count(*) FROM {table}").fetchone()[0] <= MAX_ROWS)
@@ -446,6 +539,16 @@ def _validate_state(con):
         r = _decode_receipt(f["document"])
         _require(r.event_id == f["event_id"] and _digest(f["document"]) == f["digest"])
         fixtures[r.event_id] = f
+    settlement_fixtures = {}
+    total_usage = 0
+    for f in rows["settlement_fixtures"]:
+        s = _decode_settlement(f["document"])
+        total_usage += len(s.usage)
+        _require(total_usage <= MAX_ROWS and s.settlement_id == f["settlement_id"] and _digest(f["document"]) == f["digest"])
+        settlement_fixtures[s.settlement_id] = f
+    settlements = {r["operation_id"]: r for r in rows["settlements"]}
+    _require(sorted(r["ordinal"] for r in rows["settlements"]) == list(range(1, len(settlements) + 1)))
+    blocks = {}
     claims = {r["operation_id"]: r for r in rows["claims"]}
     inbox = {}
     for r in rows["inbox"]:
@@ -458,20 +561,12 @@ def _validate_state(con):
         _require(row is not None and row["delivery_status"] == "delivered" and row["ack_id"] == ack["ack_id"])
     _require(all(r["delivery_status"] == "pending" and r["ack_id"] is None for r in deliveries.values()))
     reservations = {}
-    totals = {}
     for r in rows["reservations"]:
         _id(r["reservation_id"])
         _integer(r["amount"])
         _require(type(r["is_worker"]) is int and r["is_worker"] in (0, 1))
         _require(r["window_id"] in windows)
         reservations.setdefault(r["operation_id"], {})[r["window_id"]] = (r["amount"], r["is_worker"])
-        total, worker, has_worker = totals.get(r["window_id"], (0, 0, False))
-        totals[r["window_id"]] = (total + r["amount"], worker + r["amount"] * r["is_worker"], has_worker or bool(r["is_worker"]))
-    for window_id, (total, worker, has_worker) in totals.items():
-        w = windows[window_id]
-        _require(w.spent + total <= w.cap)
-        if has_worker:
-            _require(w.worker_spent + worker <= w.cap - w.manager_reserve)
     used = set()
     for r in rows["operations"]:
         i = _decode_intent(r["intent"])
@@ -509,8 +604,10 @@ def _validate_state(con):
         claim = claims.pop(op, None)
         chain = inbox.pop(op, [])
         cursor = cursors.pop(op, None)
+        settlement = settlements.pop(op, None)
+        _require(r["settlement_id"] == (settlement["settlement_id"] if settlement else None))
         if r["status"] == "prepared":
-            _require(claim is None and not chain and cursor is None)
+            _require(claim is None and not chain and cursor is None and settlement is None)
             continue
         _require(claim is not None)
         _id(claim["claim_id"])
@@ -536,7 +633,29 @@ def _validate_state(con):
             _require(cursor is None)
         else:
             _require(cursor is not None and tuple(cursor.values()) == (prior.source, prior.run_id, op, prior.sequence, prior.event_id))
-    _require(not any((tasks, attempts, runs, reservations, pairs, prepared, claims, inbox, cursors)))
+        if settlement is not None:
+            _require(prior is not None)
+            s = _decode_settlement(settlement["document"])
+            f = settlement_fixtures.get(s.settlement_id)
+            _require(f is not None and (f["document"], f["digest"]) == (settlement["document"], settlement["digest"]))
+            _require((settlement["settlement_id"], settlement["receipt_event_id"]) == (s.settlement_id, s.receipt_event_id))
+            outcome = _settlement_outcome(s, i, prior)
+            _require(settlement["outcome"] == outcome)
+            _take_event(pairs, settlement["audit_id"], settlement["outbox_id"], op,
+                        _settlement_event(i, aid, claim, prior, s, outcome, settlement))
+            if outcome == "overrun":
+                first = blocks.get(i.pool_id)
+                order = (settlement["ordinal"], s.settlement_id)
+                blocks[i.pool_id] = order if first is None else min(first, order)
+    _require(not any((tasks, attempts, runs, reservations, pairs, prepared, claims, inbox, cursors, settlements)))
+    _require({r["pool_id"]: r["settlement_id"] for r in rows["pool_blocks"]} == {p: s[1] for p, s in blocks.items()})
+    accounting = _accounting(rows["windows"], rows["reservations"], rows["settlements"])
+    for window_id, totals in accounting.items():
+        w = windows[window_id]
+        if totals["has_reservation"]:
+            _require(totals["spent"] + totals["reserved_total"] <= w.cap)
+        if totals["has_worker"]:
+            _require(totals["worker_spent"] + totals["reserved_worker"] <= w.cap - w.manager_reserve)
     _require(used == {aid for aid, (_, consumed) in admissions.items() if consumed})
 
 
@@ -647,13 +766,22 @@ class Ledger:
 
     def _seed_offline_fixture(self, *, clock: ClockSample, windows: tuple[WindowLimit, ...],
                               admissions: tuple[OfflineAdmission, ...], security_epoch: int = 1,
-                              locked: bool = False, receipts: tuple[OfflineReceipt, ...] = ()) -> None:
+                              locked: bool = False, receipts: tuple[OfflineReceipt, ...] = (),
+                              settlements: tuple[OfflineSettlement, ...] = ()) -> None:
         _clock(clock)
         _integer(security_epoch)
         _boolean(locked)
         _tuple(windows, WindowLimit)
         _tuple(admissions, OfflineAdmission)
         _tuple(receipts, OfflineReceipt)
+        _tuple(settlements, OfflineSettlement)
+        total_usage = 0
+        for s in settlements:
+            _tuple(s.usage, ReservationBound, nonempty=True)
+            total_usage += len(s.usage)
+            _require(total_usage <= MAX_ROWS)
+            _offline_settlement(s)
+        _require(len({s.settlement_id for s in settlements}) == len(settlements))
         # Bound aggregate work before materializing any serialized admissions.
         total_bounds = 0
         for a in admissions:
@@ -684,6 +812,9 @@ class Ledger:
                 (a.admission_id, _document(a.intent), a.boot_id, a.expires_utc_ns,
                  a.expires_boottime_ns, a.current_generation, a.revoked) for a in admissions])
             con.executemany("INSERT INTO receipt_fixtures VALUES (?,?,?)", [(eid, doc, _digest(doc)) for eid, doc in receipt_docs])
+            for s in settlements:
+                doc = _json(asdict(s))
+                con.execute("INSERT INTO settlement_fixtures VALUES (?,?,?)", (s.settlement_id, doc, _digest(doc)))
 
     def _observe_offline_clock(self, sample: ClockSample) -> None:
         _clock(sample)
@@ -724,6 +855,7 @@ class Ledger:
             if a["used"]:
                 raise LedgerConflict("offline ledger conflict")
             _require(a["intent"] == document)
+            _require(con.execute("SELECT 1 FROM pool_blocks WHERE pool_id=?", (intent.pool_id,)).fetchone() is None)
             clock = con.execute("SELECT * FROM clock").fetchone()
             security = con.execute("SELECT * FROM security").fetchone()
             _require(clock is not None and security is not None and clock["trusted"] and not security["locked"])
@@ -735,12 +867,14 @@ class Ledger:
             active = {r["window_id"]: r for r in con.execute("SELECT * FROM windows WHERE pool_id=? AND start_utc_ns<=? AND end_utc_ns>?", (intent.pool_id, now, now))}
             _require(set(active) == {b.window_id for b in intent.bounds})
             worker = intent.role not in MANAGERS
+            accounting = _accounting(_rows(con, "windows", "window_id"), _rows(con, "reservations", "reservation_id"),
+                                     _rows(con, "settlements", "ordinal"))
             for bound in intent.bounds:
                 w = active[bound.window_id]
-                total, workers = self._reserved(con, bound.window_id)
-                _require(w["spent"] + total + bound.amount <= w["cap"])
+                totals = accounting[bound.window_id]
+                _require(totals["spent"] + totals["reserved_total"] + bound.amount <= w["cap"])
                 if worker:
-                    _require(w["worker_spent"] + workers + bound.amount <= w["cap"] - w["manager_reserve"])
+                    _require(totals["worker_spent"] + totals["reserved_worker"] + bound.amount <= w["cap"] - w["manager_reserve"])
             _require(con.execute("SELECT COUNT(*) FROM operations").fetchone()[0] < MAX_ROWS)
             _event_capacity(con)
             # All policy, quota and conflict checks precede this boundary.
@@ -759,7 +893,7 @@ class Ledger:
                     f"agents/{intent.task_id}/{intent.attempt_id}", "prepared", intent.base_commit, intent.candidate_commit, intent.test_digest))
         con.execute("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?)", (intent.run_id, *scope, intent.attempt_id,
                     intent.worker_id, intent.actor_id, intent.role, "prepared", intent.lease_generation, intent.security_epoch))
-        con.execute("INSERT INTO operations VALUES (?,?,?,?,?,?,?,?,?)", (intent.operation_id, *scope,
+        con.execute("INSERT INTO operations VALUES (?,?,?,?,?,?,?,?,?,NULL)", (intent.operation_id, *scope,
                     intent.idempotency_key, admission_id, intent.run_id, document, digest, "prepared"))
         for bound in intent.bounds:
             con.execute("INSERT INTO reservations VALUES (?,?,?,?,?)", (uuid4().hex, intent.operation_id, bound.window_id, bound.amount, worker))
@@ -782,6 +916,7 @@ class Ledger:
             op = con.execute("SELECT * FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
             _require(op is not None and op["status"] == "prepared")
             i = _decode_intent(op["intent"])
+            _require(con.execute("SELECT 1 FROM pool_blocks WHERE pool_id=?", (i.pool_id,)).fetchone() is None)
             a = con.execute("SELECT * FROM admissions WHERE admission_id=?", (op["admission_id"],)).fetchone()
             clock = con.execute("SELECT * FROM clock").fetchone()
             security = con.execute("SELECT * FROM security").fetchone()
@@ -839,6 +974,42 @@ class Ledger:
                     con.execute("UPDATE cursors SET sequence=?,event_id=? WHERE operation_id=?", (receipt.sequence, receipt.event_id, receipt.operation_id))
                 return _result_response(row, receipt, "recorded")
 
+    def settle_offline(self, settlement: OfflineSettlement) -> dict:
+        _offline_settlement(settlement)
+        doc = _json(asdict(settlement))
+        with self._transaction() as con:
+            prior = con.execute("SELECT * FROM settlements WHERE settlement_id=? OR operation_id=?",
+                                (settlement.settlement_id, settlement.operation_id)).fetchall()
+            if prior:
+                if len(prior) == 1 and prior[0]["document"] == doc:
+                    return _settlement_response(prior[0], "duplicate")
+                raise LedgerConflict("offline ledger conflict")
+            f = con.execute("SELECT * FROM settlement_fixtures WHERE settlement_id=?", (settlement.settlement_id,)).fetchone()
+            _require(f is not None and (f["document"], f["digest"]) == (doc, _digest(doc)))
+            op = con.execute("SELECT * FROM operations WHERE operation_id=?", (settlement.operation_id,)).fetchone()
+            _require(op is not None and op["status"] == "claimed")
+            cursor = con.execute("SELECT * FROM cursors WHERE operation_id=?", (settlement.operation_id,)).fetchone()
+            _require(cursor is not None and cursor["event_id"] == settlement.receipt_event_id)
+            receipt = _decode_receipt(con.execute("SELECT document FROM inbox WHERE event_id=?", (cursor["event_id"],)).fetchone()[0])
+            i = _decode_intent(op["intent"])
+            claim = con.execute("SELECT * FROM claims WHERE operation_id=?", (settlement.operation_id,)).fetchone()
+            outcome = _settlement_outcome(settlement, i, receipt)
+            ordinal = con.execute("SELECT COUNT(*) FROM settlements").fetchone()[0] + 1
+            _require(ordinal <= MAX_ROWS)
+            _event_capacity(con)
+            row = {"settlement_id": settlement.settlement_id, "operation_id": settlement.operation_id,
+                   "receipt_event_id": settlement.receipt_event_id, "document": doc, "digest": _digest(doc),
+                   "outcome": outcome, "ordinal": ordinal, "audit_id": uuid4().hex, "outbox_id": uuid4().hex}
+            with _mutation(con):
+                _append_event(con, settlement.operation_id, row["audit_id"], row["outbox_id"],
+                              _settlement_event(i, op["admission_id"], claim, receipt, settlement, outcome, row))
+                _require(con.execute("INSERT INTO settlements VALUES (?,?,?,?,?,?,?,?,?)", tuple(row.values())).rowcount == 1)
+                _require(con.execute("UPDATE operations SET settlement_id=? WHERE operation_id=? AND settlement_id IS NULL",
+                                     (settlement.settlement_id, settlement.operation_id)).rowcount == 1)
+                if outcome == "overrun" and con.execute("SELECT 1 FROM pool_blocks WHERE pool_id=?", (i.pool_id,)).fetchone() is None:
+                    _require(con.execute("INSERT INTO pool_blocks VALUES (?,?)", (i.pool_id, settlement.settlement_id)).rowcount == 1)
+                return _settlement_response(row, outcome)
+
     def ack_offline_outbox(self, outbox_id: str, ack_id: str) -> dict:
         _id(outbox_id)
         _id(ack_id)
@@ -858,15 +1029,6 @@ class Ledger:
                 status = "acknowledged"
             return {"status": status, "outbox_id": outbox_id, "ack_id": ack_id, "dispatch_allowed": False}
 
-    @staticmethod
-    def _reserved(con, window_id):
-        rows = con.execute("SELECT amount,is_worker FROM reservations WHERE window_id=?", (window_id,))
-        total = workers = 0
-        for amount, is_worker in rows:
-            total += amount
-            workers += amount if is_worker else 0
-        return total, workers
-
     def snapshot(self) -> dict:
         with self._transaction(write=False) as con:
             result = {"schema_version": SCHEMA_VERSION, "authority_kind": "offline-synthetic",
@@ -875,9 +1037,11 @@ class Ledger:
                                  ("runs", "run_id"), ("admissions", "admission_id"), ("windows", "window_id"),
                                  ("reservations", "reservation_id"), ("operations", "operation_id"),
                                  ("audit", "event_id"), ("outbox", "outbox_id"), ("claims", "claim_id"),
-                                 ("inbox", "source,run_id,sequence"), ("cursors", "source,run_id"), ("acks", "ack_id")):
+                                 ("inbox", "source,run_id,sequence"), ("cursors", "source,run_id"), ("acks", "ack_id"),
+                                 ("settlements", "ordinal"), ("pool_blocks", "pool_id")):
                 result[table] = _rows(con, table, order)
             result["receipt_fixtures"] = [dict(r) for r in con.execute("SELECT event_id,digest FROM receipt_fixtures ORDER BY event_id")]
+            result["settlement_fixtures"] = [dict(r) for r in con.execute("SELECT settlement_id,digest FROM settlement_fixtures ORDER BY settlement_id")]
             for table in ("clock", "security"):
                 row = con.execute(f"SELECT * FROM {table}").fetchone()
                 result[table] = dict(row) if row else None
@@ -885,8 +1049,19 @@ class Ledger:
                     del result[table]["singleton"]
                     key = "trusted" if table == "clock" else "locked"
                     result[table][key] = bool(result[table][key])
+            accounting = _accounting(result["windows"], result["reservations"], result["settlements"])
             for w in result["windows"]:
-                w["reserved_total"], w["reserved_worker"] = self._reserved(con, w["window_id"])
+                w["initial_spent"] = w["spent"]
+                w["initial_worker_spent"] = w["worker_spent"]
+                w.update({key: value for key, value in accounting[w["window_id"]].items() if key not in {"has_reservation", "has_worker"}})
+            settlement_rows = {}
+            for row in result["settlements"]:
+                s = _decode_settlement(row.pop("document"))
+                amounts = {b.window_id: b.amount for b in s.usage}
+                settlement_rows[s.operation_id] = (row["outcome"], amounts)
+                row.update(usage=[asdict(b) for b in s.usage], evidence_digest=s.evidence_digest)
+            for row in result["pool_blocks"]:
+                row.update(blocked=True, first_settlement_id=row["settlement_id"])
             for a in result["admissions"]:
                 i = json.loads(a.pop("intent"))
                 a.update(used=bool(a["used"]), revoked=bool(a["revoked"]), epoch=i["security_epoch"],
@@ -903,10 +1078,14 @@ class Ledger:
                 o.update(claim_id=claim["claim_id"] if claim else None,
                          outcome=r["outcome"] if r else ("unknown" if claim else None),
                          source=r["source"] if r else None, external_ref=r["external_ref"] if r else None)
+                o["settlement_outcome"] = settlement_rows.get(o["operation_id"], (None, {}))[0]
                 if claim:
                     claim.update(outcome=o["outcome"], source=o["source"], external_ref=o["external_ref"])
             for r in result["reservations"]:
                 r["is_worker"] = bool(r["is_worker"])
+                outcome, amounts = settlement_rows.get(r["operation_id"], (None, {}))
+                r["reservation_status"] = {None: "held", "settled": "settled", "overrun": "overrun-held"}[outcome]
+                r["actual_amount"] = amounts.get(r["window_id"])
             for table in ("audit", "outbox"):
                 for row in result[table]:
                     row.update(json.loads(row.pop("event")))
