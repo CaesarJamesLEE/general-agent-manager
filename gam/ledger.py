@@ -298,11 +298,60 @@ class OfflineBrokerRequest:
     quota_request: OfflineQuotaRequest
 
 
+@dataclass(frozen=True)
+class OfflineWorkerSpec:
+    spec_id: str
+    image_digest: str
+    candidate_commit: str
+    tree_digest: str
+    fixture_digest: str
+    cpu_millis: int
+    memory_bytes: int
+    pids_limit: int
+    scratch_bytes: int
+    scratch_inodes: int
+    wall_ns: int
+    idle_ns: int
+    max_frame_bytes: int
+    max_response_bytes: int
+    max_input_bytes: int
+    max_output_bytes: int
+    max_requests: int
+
+
+@dataclass(frozen=True)
+class OfflineWorkerBinding:
+    binding_id: str
+    spec_id: str
+    broker_request_id: str
+    operation_id: str
+    claim_id: str
+    ownership_token: str
+
+
+@dataclass(frozen=True)
+class OfflineBrokerMessage:
+    request_id: str
+    effect: OfflineEffect
+    payload_digest: str
+
+
+@dataclass(frozen=True)
+class OfflineBrokerFrameFixture:
+    binding_id: str
+    message: OfflineBrokerMessage
+    response_text: str
+    response_digest: str
+
+
 APP_ID = int.from_bytes(b"GAML", "big")
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 MAX_INT = (1 << 63) - 1
 MAX_STATE = 64 * 1024 * 1024
 MAX_ROWS = 4096
+MAX_FRAME = 64 * 1024
+WORKER_EFFECTS = {"information": "read-fixture", "dependency": "read-manifest", "git_ci": "inspect-fixture", "inference": "infer-fixture"}
+WORKER_REASONS = {"invalid-frame", "identity-denied", "consent-denied", "quota-denied", "limit-exceeded", "fixture-denied"}
 DAY_NS = 86400 * 10**9
 CHECKPOINT_SCHEMA = "CREATE TABLE checkpoint_metadata (singleton INTEGER PRIMARY KEY CHECK(singleton=1), document TEXT NOT NULL)"
 CHECKPOINT_TIMEOUT = 5.0
@@ -363,6 +412,13 @@ SCHEMA = (
     "CREATE TABLE broker_claim_audit (event_id TEXT PRIMARY KEY, broker_request_id TEXT UNIQUE NOT NULL REFERENCES broker_decisions(broker_request_id), event TEXT NOT NULL)",
     "CREATE TABLE broker_claim_outbox (outbox_id TEXT PRIMARY KEY, broker_request_id TEXT UNIQUE NOT NULL REFERENCES broker_decisions(broker_request_id), event TEXT NOT NULL, delivery_status TEXT NOT NULL CHECK(delivery_status='pending'))",
     "CREATE TABLE broker_claim_decisions (broker_request_id TEXT PRIMARY KEY REFERENCES broker_decisions(broker_request_id), operation_id TEXT UNIQUE NOT NULL REFERENCES operations(operation_id), claim_id TEXT UNIQUE NOT NULL, request_digest TEXT NOT NULL, response TEXT NOT NULL, evidence TEXT NOT NULL, wp1_claim_id TEXT UNIQUE REFERENCES claims(claim_id), broker_audit_id TEXT UNIQUE NOT NULL REFERENCES broker_claim_audit(event_id), broker_outbox_id TEXT UNIQUE NOT NULL REFERENCES broker_claim_outbox(outbox_id))",
+    "CREATE TABLE worker_specs (spec_id TEXT PRIMARY KEY, document TEXT NOT NULL, digest TEXT NOT NULL)",
+    "CREATE TABLE worker_bindings (binding_id TEXT PRIMARY KEY, operation_id TEXT UNIQUE NOT NULL, ownership_token TEXT UNIQUE NOT NULL, document TEXT NOT NULL, digest TEXT NOT NULL)",
+    "CREATE TABLE broker_frame_fixtures (binding_id TEXT NOT NULL, request_id TEXT NOT NULL, document TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(binding_id,request_id))",
+    "CREATE TABLE worker_audit (event_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, event_type TEXT NOT NULL CHECK(event_type IN ('worker.bound','broker.response-prepared','broker.denied')), event TEXT NOT NULL, UNIQUE(session_id,event_type))",
+    "CREATE TABLE worker_outbox (outbox_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, event_type TEXT NOT NULL CHECK(event_type IN ('worker.bound','broker.response-prepared','broker.denied')), event TEXT NOT NULL, delivery_status TEXT NOT NULL CHECK(delivery_status='pending'), UNIQUE(session_id,event_type))",
+    f"CREATE TABLE worker_sessions (session_id TEXT PRIMARY KEY, binding_id TEXT UNIQUE NOT NULL REFERENCES worker_bindings(binding_id), operation_id TEXT UNIQUE NOT NULL REFERENCES operations(operation_id), spec_id TEXT NOT NULL REFERENCES worker_specs(spec_id), broker_request_id TEXT NOT NULL REFERENCES broker_claim_decisions(broker_request_id), claim_id TEXT NOT NULL REFERENCES claims(claim_id), ownership_token TEXT UNIQUE NOT NULL, binding_digest TEXT NOT NULL, spec_digest TEXT NOT NULL, boot_id TEXT NOT NULL, {_uint_column('utc_ns')}, {_uint_column('boottime_ns')}, {_uint_column('generation')}, {_uint_column('security_epoch')}, audit_id TEXT UNIQUE NOT NULL REFERENCES worker_audit(event_id), outbox_id TEXT UNIQUE NOT NULL REFERENCES worker_outbox(outbox_id), {_bool_column('closed')})",
+    f"CREATE TABLE broker_frame_decisions (session_id TEXT PRIMARY KEY REFERENCES worker_sessions(session_id), {_uint_column('frame_size')}, frame_digest TEXT, request_id TEXT, outcome TEXT NOT NULL CHECK(outcome IN ('prepared','denied')), reason TEXT, response_digest TEXT, response_size INTEGER CHECK(response_size IS NULL OR (typeof(response_size)='integer' AND response_size>0)), boot_id TEXT NOT NULL, {_uint_column('utc_ns')}, {_uint_column('boottime_ns')}, {_bool_column('trusted')}, audit_id TEXT UNIQUE NOT NULL REFERENCES worker_audit(event_id), outbox_id TEXT UNIQUE NOT NULL REFERENCES worker_outbox(outbox_id))",
 )
 
 
@@ -845,6 +901,132 @@ def _broker_claim_event(result, evidence):
             "event_type": kind, "notification_required": True, "result": result, "evidence": evidence}
 
 
+def _worker_spec(value):
+    _require(type(value) is OfflineWorkerSpec)
+    _id(value.spec_id)
+    for field in ("image_digest", "tree_digest", "fixture_digest"):
+        _hex(getattr(value, field), (64,))
+    _hex(value.candidate_commit, (40, 64))
+    limits = {"cpu_millis": 1000, "memory_bytes": 256 * 1024**2, "pids_limit": 64,
+              "scratch_bytes": 16 * 1024**2, "scratch_inodes": 1024, "wall_ns": 60 * 10**9,
+              "idle_ns": 60 * 10**9, "max_frame_bytes": MAX_FRAME, "max_response_bytes": MAX_FRAME,
+              "max_input_bytes": 1024**2, "max_output_bytes": 1024**2, "max_requests": 1}
+    for key, cap in limits.items():
+        number = getattr(value, key)
+        _integer(number)
+        _require(0 < number <= cap)
+    _require(value.idle_ns <= value.wall_ns)
+
+
+def _worker_binding(value):
+    _require(type(value) is OfflineWorkerBinding)
+    for field in ("binding_id", "spec_id", "broker_request_id", "operation_id", "claim_id", "ownership_token"):
+        _id(getattr(value, field))
+
+
+def _broker_message(value):
+    _require(type(value) is OfflineBrokerMessage)
+    _id(value.request_id)
+    _effect(value.effect)
+    _hex(value.payload_digest, (64,))
+
+
+def _frame_fixture(value):
+    _require(type(value) is OfflineBrokerFrameFixture)
+    _id(value.binding_id)
+    _broker_message(value.message)
+    _ascii(value.response_text, MAX_FRAME)
+    _hex(value.response_digest, (64,))
+    _require(_digest(value.response_text) == value.response_digest)
+
+
+def _decode_worker(document, cls, validate):
+    _require(type(document) is str and len(document) <= MAX_STATE)
+    data = json.loads(document)
+    _require(type(data) is dict)
+    if cls is OfflineBrokerMessage:
+        data["effect"] = OfflineEffect(**data["effect"])
+    elif cls is OfflineBrokerFrameFixture:
+        data["message"] = _decode_worker(_json(data["message"]), OfflineBrokerMessage, _broker_message)
+    value = cls(**data)
+    validate(value)
+    _require(_json(asdict(value)) == document)
+    return value
+
+
+def encode_offline_broker_frame(message: OfflineBrokerMessage) -> bytes:
+    """Pure synthetic framing helper; no I/O or transport authority."""
+    _broker_message(message)
+    payload = _json(asdict(message)).encode("utf-8")
+    _require(len(payload) + 4 <= MAX_FRAME)
+    return len(payload).to_bytes(4, "big") + payload
+
+
+def _decode_frame(frame):
+    _require(len(frame) >= 4 and int.from_bytes(frame[:4], "big") == len(frame) - 4)
+    return _decode_worker(frame[4:].decode("utf-8"), OfflineBrokerMessage, _broker_message)
+
+
+def _worker_session_id(document):
+    return _digest("gam-offline-worker-session-v1:" + document)
+
+
+def _worker_allow(effect):
+    return WORKER_EFFECTS.get(effect.channel) == effect.operation
+
+
+def _worker_ownership():
+    return {"source": "offline-synthetic", "container_id": None, "host_pid": None,
+            "pid_starttime": None, "cgroup": None, "verified": False}
+
+
+def _worker_desired_policy():
+    return {"checkout_mount": "read-only-rprivate", "fixture_mount": "read-only-rprivate",
+            "scratch": "private-tmpfs-nosuid-nodev-noexec", "host_rw_bind": False,
+            "fixture": "fixed-benign-deterministic", "uid": 65532, "rootfs_read_only": True,
+            "capabilities": [], "no_new_privileges": True, "seccomp_required": True,
+            "private_namespaces": ["pid", "ipc", "uts", "net", "cgroup"], "network": "none",
+            "host_sockets": False, "environment_secrets": False}
+
+
+def _worker_actual_evidence():
+    return {"image": "not_run", "checkout": "not_run", "uid": "not_run", "cgroup": "not_run", "stop": "not_run"}
+
+
+def _worker_open_result(binding_id, row=None, status="denied"):
+    return {"status": status, "binding_id": binding_id, "session_id": row["session_id"] if row else None,
+            "audit_id": row["audit_id"] if row else None, "outbox_id": row["outbox_id"] if row else None,
+            "actual_runtime_verified": False, "dispatch_allowed": False}
+
+
+def _frame_result(session_id, row=None, *, status="denied", response=None):
+    return {"status": status, "session_id": session_id, "request_id": row["request_id"] if row else None,
+            "audit_id": row["audit_id"] if row else None, "outbox_id": row["outbox_id"] if row else None,
+            "response": response, "reason": row["reason"] if row else None,
+            "delivery": "unknown" if row and row["outcome"] == "prepared" else "none", "dispatch_allowed": False}
+
+
+def _worker_bound_event(row):
+    return {"event_id": row["audit_id"], "session_id": row["session_id"], "event_type": "worker.bound",
+            "notification_required": True, "binding_id": row["binding_id"], "operation_id": row["operation_id"],
+            "spec_id": row["spec_id"], "broker_request_id": row["broker_request_id"], "claim_id": row["claim_id"],
+            "binding_digest": row["binding_digest"], "spec_digest": row["spec_digest"],
+            "boot_id": row["boot_id"], "utc_ns": row["utc_ns"], "boottime_ns": row["boottime_ns"],
+            "generation": row["generation"], "security_epoch": row["security_epoch"],
+            "actual_runtime_verified": False, "dispatch_allowed": False}
+
+
+def _worker_frame_event(session, row):
+    return {"event_id": row["audit_id"], "session_id": row["session_id"],
+            "event_type": "broker.response-prepared" if row["outcome"] == "prepared" else "broker.denied",
+            "notification_required": True, "binding_id": session["binding_id"], "operation_id": session["operation_id"],
+            "request_id": row["request_id"], "frame_size": row["frame_size"], "frame_digest": row["frame_digest"],
+            "outcome": row["outcome"], "reason": row["reason"], "response_digest": row["response_digest"],
+            "response_size": row["response_size"], "boot_id": row["boot_id"], "utc_ns": row["utc_ns"],
+            "boottime_ns": row["boottime_ns"], "trusted": bool(row["trusted"]),
+            "delivery": "unknown" if row["outcome"] == "prepared" else "none", "dispatch_allowed": False}
+
+
 def _rows(con, table, order):
     return [dict(row) for row in con.execute(f"SELECT * FROM {table} ORDER BY {order}")]
 
@@ -1320,6 +1502,163 @@ def _validate_broker_claims(rows, clock, security, fixtures, operations):
     _require(successful == {op_id for op_id in claims_by_op if operations[op_id]["broker_request_id"] is not None})
 
 
+def _worker_link(binding, spec, rows):
+    """Resolve only immutable synthetic C2 relations, not current authority."""
+    def find(table, key, value):
+        return next((r for r in rows[table] if r[key] == value), None)
+
+    f = find("broker_requests", "broker_request_id", binding.broker_request_id)
+    p = find("broker_decisions", "broker_request_id", binding.broker_request_id)
+    c = find("broker_claim_decisions", "broker_request_id", binding.broker_request_id)
+    op = find("operations", "operation_id", binding.operation_id)
+    claim = find("claims", "claim_id", binding.claim_id)
+    use = find("broker_capability_uses", "broker_request_id", binding.broker_request_id)
+    if not all((f, p, c, op, claim, use)):
+        return None
+    request = _decode_broker(f["document"])
+    i = request.consent_request.intent
+    prepare, claimed = json.loads(p["response"]), json.loads(c["response"])
+    if (prepare["outcome"] != "prepared" or claimed["outcome"] != "claimed"
+            or not (i.operation_id == binding.operation_id == p["prepared_operation_id"] == c["operation_id"] == claim["operation_id"])
+            or binding.claim_id != c["claim_id"] or c["wp1_claim_id"] != binding.claim_id
+            or op["broker_request_id"] != binding.broker_request_id or op["status"] != "claimed"
+            or op["intent"] != _document(i) or op["admission_id"] != prepare["admission_id"]
+            or use["operation_id"] != i.operation_id or use["capability_id"] != request.consent_request.capability_id
+            or spec.candidate_commit != i.candidate_commit or not _worker_allow(request.consent_request.effect)):
+        return None
+    admission = find("admissions", "admission_id", op["admission_id"])
+    if admission is None or admission["used"] != 1 or admission["intent"] != op["intent"]:
+        return None
+    reservations = [r for r in rows["reservations"] if r["operation_id"] == i.operation_id]
+    own_hold = {r["window_id"]: r["amount"] for r in reservations}
+    if (sorted(r["reservation_id"] for r in reservations) != prepare["reservation_ids"]
+            or own_hold != {b.window_id: b.amount for b in i.bounds}
+            or any(r["is_worker"] != int(i.role not in MANAGERS) for r in reservations)):
+        return None
+    return {"request": request, "claim_evidence": json.loads(c["evidence"]), "admission": admission,
+            "operation": op, "own_hold": own_hold}
+
+
+WORKER_LINK_TABLES = ("broker_requests", "broker_decisions", "broker_claim_decisions", "operations", "claims",
+                      "broker_capability_uses", "admissions", "reservations", "inbox", "settlements")
+
+
+def _worker_link_from_db(con, binding, spec):
+    rows = {t: [dict(r) for r in con.execute(f"SELECT * FROM {t}")] for t in WORKER_LINK_TABLES}
+    link = _worker_link(binding, spec, rows)
+    if link is not None and (any(r["operation_id"] == binding.operation_id for r in rows["inbox"])
+                             or any(r["operation_id"] == binding.operation_id for r in rows["settlements"])):
+        return None
+    return link
+
+
+def _worker_historical_time(link, historical, rows):
+    origin = link["claim_evidence"]["clock"]
+    a = link["admission"]
+    _require(historical["boot_id"] == origin["boot_id"] == a["boot_id"]
+             and origin["utc_ns"] <= historical["utc_ns"] < a["expires_utc_ns"]
+             and origin["boottime_ns"] <= historical["boottime_ns"] < a["expires_boottime_ns"])
+    observed = {r["observation_id"]: r for r in rows["quota_observations"]}
+    for w in link["claim_evidence"]["windows"]:
+        _require(w["start_utc_ns"] <= historical["utc_ns"] < w["end_utc_ns"] and w["observation_id"] in observed)
+        row = observed[w["observation_id"]]
+        o = _decode_quota(row["document"], OfflineQuotaObservation, _quota_observation)
+        _require(_quota_freshness(o, {**historical, "trusted": True}) == "fresh")
+
+
+def _worker_elapsed(spec, session, clock):
+    utc = clock["utc_ns"] - session["utc_ns"]
+    boot = clock["boottime_ns"] - session["boottime_ns"]
+    return clock["boot_id"] == session["boot_id"] and all(0 <= elapsed < min(spec.wall_ns, spec.idle_ns) for elapsed in (utc, boot))
+
+
+def _validate_workers(rows, clock):
+    specs, bindings, fixtures = {}, {}, {}
+    for row in rows["worker_specs"]:
+        s = _decode_worker(row["document"], OfflineWorkerSpec, _worker_spec)
+        _require(s.spec_id == row["spec_id"] and _digest(row["document"]) == row["digest"])
+        specs[s.spec_id] = (s, row)
+    for row in rows["worker_bindings"]:
+        b = _decode_worker(row["document"], OfflineWorkerBinding, _worker_binding)
+        _require((row["binding_id"], row["operation_id"], row["ownership_token"]) == (b.binding_id, b.operation_id, b.ownership_token)
+                 and _digest(row["document"]) == row["digest"])
+        bindings[b.binding_id] = (b, row)
+    total = 0
+    for row in rows["broker_frame_fixtures"]:
+        f = _decode_worker(row["document"], OfflineBrokerFrameFixture, _frame_fixture)
+        total += len(f.response_text)
+        key = (f.binding_id, f.message.request_id)
+        _require(total <= MAX_STATE and key == (row["binding_id"], row["request_id"]) and _digest(row["document"]) == row["digest"])
+        fixtures[key] = f
+    audit = {r["event_id"]: r for r in rows["worker_audit"]}
+    outbox = {r["outbox_id"]: r for r in rows["worker_outbox"]}
+    decisions = {r["session_id"]: r for r in rows["broker_frame_decisions"]}
+
+    def take_event(row, event):
+        _id(row["audit_id"])
+        _id(row["outbox_id"])
+        a, o = audit.pop(row["audit_id"], None), outbox.pop(row["outbox_id"], None)
+        _require(a is not None and o is not None and a["session_id"] == o["session_id"] == row["session_id"]
+                 and a["event_type"] == o["event_type"] == event["event_type"]
+                 and a["event"] == o["event"] == _json(event) and o["delivery_status"] == "pending")
+
+    for row in rows["worker_sessions"]:
+        _require(row["binding_id"] in bindings and row["spec_id"] in specs)
+        b, bf = bindings[row["binding_id"]]
+        s, sf = specs[row["spec_id"]]
+        _require(row["session_id"] == _worker_session_id(bf["document"])
+                 and (row["operation_id"], row["spec_id"], row["broker_request_id"], row["claim_id"], row["ownership_token"])
+                 == (b.operation_id, b.spec_id, b.broker_request_id, b.claim_id, b.ownership_token)
+                 and row["binding_digest"] == bf["digest"] and row["spec_digest"] == sf["digest"])
+        link = _worker_link(b, s, rows)
+        _require(link is not None)
+        i = link["request"].consent_request.intent
+        _clock(ClockSample(row["boot_id"], row["utc_ns"], row["boottime_ns"]))
+        _require(row["generation"] == i.lease_generation and row["security_epoch"] == i.security_epoch
+                 and row["boot_id"] == clock["boot_id"] and row["utc_ns"] <= clock["utc_ns"] and row["boottime_ns"] <= clock["boottime_ns"])
+        _worker_historical_time(link, row, rows)
+        take_event(row, _worker_bound_event(row))
+        decision = decisions.pop(row["session_id"], None)
+        _require(type(row["closed"]) is int and row["closed"] == int(decision is not None))
+        if decision is None:
+            continue
+        _integer(decision["frame_size"])
+        _clock(ClockSample(decision["boot_id"], decision["utc_ns"], decision["boottime_ns"]))
+        _require(type(decision["trusted"]) is int and decision["trusted"] in (0, 1)
+                 and decision["boot_id"] == clock["boot_id"] == row["boot_id"]
+                 and row["utc_ns"] <= decision["utc_ns"] <= clock["utc_ns"]
+                 and row["boottime_ns"] <= decision["boottime_ns"] <= clock["boottime_ns"])
+        if not decision["trusted"]:
+            _require(not clock["trusted"] and decision["utc_ns"] == clock["utc_ns"] and decision["boottime_ns"] == clock["boottime_ns"])
+        size = decision["frame_size"]
+        oversize = size > min(s.max_frame_bytes, s.max_input_bytes)
+        if oversize:
+            _require(decision["frame_digest"] is None and decision["reason"] == "limit-exceeded" and decision["request_id"] is None)
+        else:
+            _hex(decision["frame_digest"], (64,))
+        if decision["request_id"] is not None:
+            _id(decision["request_id"])
+        if decision["outcome"] == "prepared":
+            _require(decision["reason"] is None and not oversize and decision["trusted"] and _worker_elapsed(s, row, decision))
+            _worker_historical_time(link, decision, rows)
+            f = fixtures.get((b.binding_id, decision["request_id"]))
+            _require(f is not None and f.message.effect == link["request"].consent_request.effect
+                     and f.message.payload_digest == i.payload_digest and _worker_allow(f.message.effect))
+            frame = encode_offline_broker_frame(f.message)
+            _require(len(frame) == size and hashlib.sha256(frame).hexdigest() == decision["frame_digest"]
+                     and decision["response_digest"] == f.response_digest and decision["response_size"] == len(f.response_text)
+                     and decision["response_size"] <= min(s.max_response_bytes, s.max_output_bytes))
+        else:
+            _require(decision["outcome"] == "denied" and decision["reason"] in WORKER_REASONS
+                     and decision["response_digest"] is None and decision["response_size"] is None)
+            if decision["reason"] in {"invalid-frame", "consent-denied", "quota-denied"}:
+                _require(decision["request_id"] is None)
+            if decision["reason"] == "fixture-denied":
+                _require(decision["request_id"] is not None)
+        take_event(decision, _worker_frame_event(row, decision))
+    _require(not any((audit, outbox, decisions)))
+
+
 def _validate_state(con):
     """Check the complete WP1A state, including invariants beyond SQLite FKs.
 
@@ -1331,7 +1670,9 @@ def _validate_state(con):
               "settlement_fixtures", "settlements", "pool_blocks", "principals", "decisions", "capabilities",
               "revocation_fixtures", "revocations", "consent_audit", "consent_outbox", "quota_policies",
               "quota_observations", "quota_requests", "broker_requests", "broker_decisions", "broker_audit", "broker_outbox",
-              "broker_capability_uses", "broker_claim_decisions", "broker_claim_audit", "broker_claim_outbox")
+              "broker_capability_uses", "broker_claim_decisions", "broker_claim_audit", "broker_claim_outbox",
+              "worker_specs", "worker_bindings", "broker_frame_fixtures", "worker_sessions", "worker_audit", "worker_outbox",
+              "broker_frame_decisions")
     rows = {}
     for table in tables:
         _require(con.execute(f"SELECT count(*) FROM {table}").fetchone()[0] <= MAX_ROWS)
@@ -1349,6 +1690,7 @@ def _validate_state(con):
     _validate_consent(rows, clock)
     _validate_quota(rows)
     _validate_broker(rows, clock, security)
+    _validate_workers(rows, clock)
     windows = {}
     for row in rows["windows"]:
         w = WindowLimit(**row)
@@ -2025,7 +2367,10 @@ class Ledger:
                               quota_policies: tuple[OfflineQuotaPolicy, ...] = (),
                               quota_observations: tuple[OfflineQuotaObservation, ...] = (),
                               quota_requests: tuple[OfflineQuotaRequest, ...] = (),
-                              broker_requests: tuple[OfflineBrokerRequest, ...] = ()) -> None:
+                              broker_requests: tuple[OfflineBrokerRequest, ...] = (),
+                              worker_specs: tuple[OfflineWorkerSpec, ...] = (),
+                              worker_bindings: tuple[OfflineWorkerBinding, ...] = (),
+                              broker_frames: tuple[OfflineBrokerFrameFixture, ...] = ()) -> None:
         _clock(clock)
         _integer(security_epoch)
         _boolean(locked)
@@ -2034,6 +2379,22 @@ class Ledger:
         _tuple(receipts, OfflineReceipt)
         _tuple(settlements, OfflineSettlement)
         _tuple(broker_requests, OfflineBrokerRequest)
+        _tuple(worker_specs, OfflineWorkerSpec)
+        _tuple(worker_bindings, OfflineWorkerBinding)
+        _tuple(broker_frames, OfflineBrokerFrameFixture)
+        for spec in worker_specs:
+            _worker_spec(spec)
+        for binding in worker_bindings:
+            _worker_binding(binding)
+        total_response = 0
+        for frame in broker_frames:
+            _frame_fixture(frame)
+            total_response += len(frame.response_text)
+            _require(total_response <= MAX_STATE)
+        _require(len({s.spec_id for s in worker_specs}) == len(worker_specs))
+        for field in ("binding_id", "operation_id", "ownership_token"):
+            _require(len({getattr(b, field) for b in worker_bindings}) == len(worker_bindings))
+        _require(len({(f.binding_id, f.message.request_id) for f in broker_frames}) == len(broker_frames))
         broker_bounds = 0
         for req in broker_requests:
             _broker_request(req)
@@ -2127,6 +2488,20 @@ class Ledger:
             for request in broker_requests:
                 doc = _json(asdict(request))
                 if con.execute("INSERT INTO broker_requests VALUES (?,?,?,?)", (request.broker_request_id, _broker_admission(doc), doc, _digest(doc))).rowcount != 1:
+                    raise LedgerStorageError("offline ledger storage failed")
+            for spec in worker_specs:
+                doc = _json(asdict(spec))
+                if con.execute("INSERT INTO worker_specs VALUES (?,?,?)", (spec.spec_id, doc, _digest(doc))).rowcount != 1:
+                    raise LedgerStorageError("offline ledger storage failed")
+            for binding in worker_bindings:
+                doc = _json(asdict(binding))
+                if con.execute("INSERT INTO worker_bindings VALUES (?,?,?,?,?)", (binding.binding_id, binding.operation_id,
+                                binding.ownership_token, doc, _digest(doc))).rowcount != 1:
+                    raise LedgerStorageError("offline ledger storage failed")
+            for fixture in broker_frames:
+                doc = _json(asdict(fixture))
+                if con.execute("INSERT INTO broker_frame_fixtures VALUES (?,?,?,?)", (fixture.binding_id, fixture.message.request_id,
+                                doc, _digest(doc))).rowcount != 1:
                     raise LedgerStorageError("offline ledger storage failed")
 
     def evaluate_offline_quota(self, request: OfflineQuotaRequest) -> dict:
@@ -2471,6 +2846,151 @@ class Ledger:
                     _require(con.execute("UPDATE operations SET broker_request_id=? WHERE operation_id=?", (rid, i.operation_id)).rowcount == 1)
                 return result
 
+    def _worker_current_consent(self, con, link, clock, session=None):
+        evidence = _broker_evidence(con)
+        request = link["request"]
+        origin = link["claim_evidence"]
+        consent = self._evaluate_consent(con, request.consent_request, evidence)
+        if (consent["status"] != "eligible" or evidence["current_generation"] != origin["current_generation"]
+                or evidence["security_epoch"] != origin["security_epoch"] or clock is None
+                or clock["boot_id"] != origin["clock"]["boot_id"] or clock["utc_ns"] < origin["clock"]["utc_ns"]
+                or clock["boottime_ns"] < origin["clock"]["boottime_ns"]):
+            return False
+        if session is not None:
+            return (clock["boot_id"] == session["boot_id"] and clock["utc_ns"] >= session["utc_ns"]
+                    and clock["boottime_ns"] >= session["boottime_ns"] and evidence["current_generation"] == session["generation"]
+                    and evidence["security_epoch"] == session["security_epoch"])
+        return True
+
+    def _worker_current_quota(self, con, link):
+        evidence = _broker_evidence(con)
+        result = self._evaluate_quota(con, link["request"].quota_request, evidence, own_hold=link["own_hold"])
+        fields = ("window_id", "observation_id", "observation_digest", "start_utc_ns", "end_utc_ns", "cap", "manager_reserve", "bound")
+        return (result["status"] == "eligible" and [tuple(w[k] for k in fields) for w in evidence["windows"]]
+                == [tuple(w[k] for k in fields) for w in link["claim_evidence"]["windows"]])
+
+    @staticmethod
+    def _worker_capacity(con, tables, planned):
+        for table in tables:
+            _require(con.execute(f"SELECT count(*) FROM {table}").fetchone()[0] < MAX_ROWS)
+        page_bytes = con.execute("PRAGMA page_count").fetchone()[0] * con.execute("PRAGMA page_size").fetchone()[0]
+        _require(page_bytes + planned <= MAX_STATE)
+
+    @staticmethod
+    def _worker_append_event(con, row, event):
+        doc = _json(event)
+        _require(con.execute("INSERT INTO worker_audit VALUES (?,?,?,?)", (row["audit_id"], row["session_id"], event["event_type"], doc)).rowcount == 1)
+        _require(con.execute("INSERT INTO worker_outbox VALUES (?,?,?,?,'pending')", (row["outbox_id"], row["session_id"], event["event_type"], doc)).rowcount == 1)
+
+    def open_offline_worker(self, binding: OfflineWorkerBinding) -> dict:
+        _worker_binding(binding)
+        doc = _json(asdict(binding))
+        digest = _digest(doc)
+        session_id = _worker_session_id(doc)
+        with self._transaction() as con:
+            fixture = con.execute("SELECT * FROM worker_bindings WHERE binding_id=?", (binding.binding_id,)).fetchone()
+            if fixture is None or (fixture["document"], fixture["digest"]) != (doc, digest):
+                return _worker_open_result(binding.binding_id)
+            prior = con.execute("SELECT * FROM worker_sessions WHERE binding_id=? OR operation_id=? OR session_id=?",
+                                (binding.binding_id, binding.operation_id, session_id)).fetchall()
+            if prior:
+                if len(prior) == 1 and (prior[0]["binding_id"], prior[0]["session_id"], prior[0]["binding_digest"]) == (binding.binding_id, session_id, digest):
+                    return _worker_open_result(binding.binding_id, prior[0], "duplicate")
+                raise LedgerConflict("offline ledger conflict")
+            spec_row = con.execute("SELECT * FROM worker_specs WHERE spec_id=?", (binding.spec_id,)).fetchone()
+            if spec_row is None:
+                return _worker_open_result(binding.binding_id)
+            spec = _decode_worker(spec_row["document"], OfflineWorkerSpec, _worker_spec)
+            link = _worker_link_from_db(con, binding, spec)
+            clock = con.execute("SELECT * FROM clock").fetchone()
+            if link is None or not self._worker_current_consent(con, link, clock) or not self._worker_current_quota(con, link):
+                return _worker_open_result(binding.binding_id)
+            i = link["request"].consent_request.intent
+            row = {"session_id": session_id, "binding_id": binding.binding_id, "operation_id": binding.operation_id,
+                   "spec_id": binding.spec_id, "broker_request_id": binding.broker_request_id, "claim_id": binding.claim_id,
+                   "ownership_token": binding.ownership_token, "binding_digest": digest, "spec_digest": spec_row["digest"],
+                   "boot_id": clock["boot_id"], "utc_ns": clock["utc_ns"], "boottime_ns": clock["boottime_ns"],
+                   "generation": i.lease_generation, "security_epoch": i.security_epoch,
+                   "audit_id": uuid4().hex, "outbox_id": uuid4().hex, "closed": 0}
+            event = _worker_bound_event(row)
+            self._worker_capacity(con, ("worker_sessions", "worker_audit", "worker_outbox"),
+                                  3 * len(_json([row, event]).encode()))
+            with _mutation(con):
+                self._worker_append_event(con, row, event)
+                _require(con.execute("INSERT INTO worker_sessions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", tuple(row.values())).rowcount == 1)
+                return _worker_open_result(binding.binding_id, row, "bound")
+
+    def exchange_offline_broker_frame(self, session_id: str, frame: bytes) -> dict:
+        _id(session_id)
+        _require(type(frame) is bytes)
+        response_text = None
+        with self._transaction() as con:
+            session = con.execute("SELECT * FROM worker_sessions WHERE session_id=?", (session_id,)).fetchone()
+            if session is None:
+                return _frame_result(session_id)
+            binding = _decode_worker(con.execute("SELECT document FROM worker_bindings WHERE binding_id=?", (session["binding_id"],)).fetchone()[0], OfflineWorkerBinding, _worker_binding)
+            spec = _decode_worker(con.execute("SELECT document FROM worker_specs WHERE spec_id=?", (session["spec_id"],)).fetchone()[0], OfflineWorkerSpec, _worker_spec)
+            size = len(frame)
+            oversize = size > min(spec.max_frame_bytes, spec.max_input_bytes)
+            digest = None if oversize else hashlib.sha256(frame).hexdigest()
+            if session["closed"]:
+                prior = con.execute("SELECT * FROM broker_frame_decisions WHERE session_id=?", (session_id,)).fetchone()
+                if digest is not None and prior["frame_digest"] == digest and prior["frame_size"] == size:
+                    return _frame_result(session_id, prior, status="duplicate")
+                raise LedgerConflict("offline ledger conflict")
+            clock = con.execute("SELECT * FROM clock").fetchone()
+            request_id = None
+            response_digest = response_size = None
+            if oversize:
+                reason = "limit-exceeded"
+            else:
+                link = _worker_link_from_db(con, binding, spec)
+                if link is None:
+                    reason = "identity-denied"
+                elif not self._worker_current_consent(con, link, clock, session):
+                    reason = "consent-denied"
+                elif not _worker_elapsed(spec, session, clock):
+                    reason = "limit-exceeded"
+                elif not self._worker_current_quota(con, link):
+                    reason = "quota-denied"
+                else:
+                    try:
+                        message = _decode_frame(frame)
+                    except (LedgerRejected, ValueError, TypeError, KeyError, RecursionError):
+                        reason = "invalid-frame"
+                    else:
+                        request_id = message.request_id
+                        c = link["request"].consent_request
+                        if message.effect != c.effect or message.payload_digest != c.intent.payload_digest or not _worker_allow(message.effect):
+                            reason = "identity-denied"
+                        else:
+                            fixture_row = con.execute("SELECT document FROM broker_frame_fixtures WHERE binding_id=? AND request_id=?",
+                                                      (binding.binding_id, request_id)).fetchone()
+                            fixture = _decode_worker(fixture_row[0], OfflineBrokerFrameFixture, _frame_fixture) if fixture_row else None
+                            if fixture is None or fixture.message != message:
+                                reason = "fixture-denied"
+                            elif len(fixture.response_text) > min(spec.max_response_bytes, spec.max_output_bytes):
+                                reason = "limit-exceeded"
+                            else:
+                                reason = None
+                                response_text = fixture.response_text
+                                response_digest, response_size = fixture.response_digest, len(response_text)
+            outcome = "prepared" if reason is None else "denied"
+            row = {"session_id": session_id, "frame_size": size, "frame_digest": digest, "request_id": request_id,
+                   "outcome": outcome, "reason": reason, "response_digest": response_digest, "response_size": response_size,
+                   "boot_id": clock["boot_id"], "utc_ns": clock["utc_ns"], "boottime_ns": clock["boottime_ns"],
+                   "trusted": clock["trusted"], "audit_id": uuid4().hex, "outbox_id": uuid4().hex}
+            event = _worker_frame_event(session, row)
+            self._worker_capacity(con, ("broker_frame_decisions", "worker_audit", "worker_outbox"),
+                                  3 * len(_json([row, event]).encode()))
+            with _mutation(con):
+                self._worker_append_event(con, row, event)
+                _require(con.execute("INSERT INTO broker_frame_decisions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", tuple(row.values())).rowcount == 1)
+                _require(con.execute("UPDATE worker_sessions SET closed=1 WHERE session_id=? AND closed=0", (session_id,)).rowcount == 1)
+        # The bytes are materialized only after the transaction has committed
+        # and closed. A failed response report is never grounds for replay.
+        return _frame_result(session_id, row, status=outcome, response=response_text.encode("ascii") if response_text is not None else None)
+
     def claim_broker_offline(self, request: OfflineBrokerRequest, claim_id: str) -> dict:
         _broker_request(request)
         _id(claim_id)
@@ -2716,6 +3236,24 @@ class Ledger:
                                             for r in con.execute("SELECT * FROM broker_claim_audit ORDER BY event_id")]
             result["broker_claim_outbox"] = [{"outbox_id": r["outbox_id"], "event": json.loads(r["event"]), "delivery_status": r["delivery_status"]}
                                              for r in con.execute("SELECT * FROM broker_claim_outbox ORDER BY outbox_id")]
+            result["worker_specs"] = [{**json.loads(r["document"]), "digest": r["digest"], "desired": _worker_desired_policy(),
+                                       "actual_evidence": _worker_actual_evidence(), "actual_runtime_verified": False}
+                                      for r in con.execute("SELECT * FROM worker_specs ORDER BY spec_id")]
+            result["worker_bindings"] = [{**json.loads(r["document"]), "digest": r["digest"], "actual_ownership": _worker_ownership(),
+                                          "actual_runtime_verified": False}
+                                         for r in con.execute("SELECT * FROM worker_bindings ORDER BY binding_id")]
+            result["broker_frame_fixtures"] = [dict(r) for r in con.execute("SELECT binding_id,request_id,digest FROM broker_frame_fixtures ORDER BY binding_id,request_id")]
+            result["worker_sessions"] = _rows(con, "worker_sessions", "session_id")
+            for row in result["worker_sessions"]:
+                row.update(closed=bool(row["closed"]), status="closed" if row["closed"] else "bound",
+                           actual_ownership=_worker_ownership(), actual_runtime_verified=False, dispatch_allowed=False)
+            result["broker_frame_decisions"] = _rows(con, "broker_frame_decisions", "session_id")
+            for row in result["broker_frame_decisions"]:
+                row.update(trusted=bool(row["trusted"]), delivery="unknown" if row["outcome"] == "prepared" else "none", dispatch_allowed=False)
+            result["worker_audit"] = [{"event_id": r["event_id"], "event": json.loads(r["event"])}
+                                      for r in con.execute("SELECT * FROM worker_audit ORDER BY event_id")]
+            result["worker_outbox"] = [{"outbox_id": r["outbox_id"], "event": json.loads(r["event"]), "delivery_status": r["delivery_status"]}
+                                       for r in con.execute("SELECT * FROM worker_outbox ORDER BY outbox_id")]
             for table, key in (("quota_policies", "policy_id"), ("quota_observations", "observation_id")):
                 result[table] = _rows(con, table, key)
                 for row in result[table]:
