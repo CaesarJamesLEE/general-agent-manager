@@ -94,11 +94,35 @@ class OfflineAdmission:
     revoked: bool = False
 
 
+@dataclass(frozen=True)
+class OfflineReceipt:
+    event_id: str
+    source_event_id: str
+    sequence: int
+    source: str
+    operation_id: str
+    project_id: str
+    task_id: str
+    attempt_id: str
+    run_id: str
+    lease_generation: int
+    security_epoch: int
+    consent_revision: str
+    policy_revision: str
+    boot_id: str
+    observed_utc_ns: int
+    observed_boottime_ns: int
+    external_ref: str | None
+    outcome: str
+    evidence_digest: str
+
+
 APP_ID = int.from_bytes(b"GAML", "big")
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MAX_INT = (1 << 63) - 1
 MAX_STATE = 64 * 1024 * 1024
 MAX_ROWS = 4096
+OUTCOMES = {"unknown", "confirmed-succeeded", "confirmed-failed", "confirmed-not-started"}
 MANAGERS = {"general-manager", "project-manager"}
 ROLES = MANAGERS | {"researcher", "tester", "coder", "reviewer", "assistant"}
 
@@ -122,10 +146,15 @@ SCHEMA = (
     f"CREATE TABLE tasks (project_id TEXT NOT NULL, task_id TEXT NOT NULL, {STATUS}, requirement_revision TEXT NOT NULL, acceptance_revision TEXT NOT NULL, PRIMARY KEY(project_id,task_id))",
     f"CREATE TABLE attempts (project_id TEXT NOT NULL, task_id TEXT NOT NULL, attempt_id TEXT NOT NULL, branch TEXT NOT NULL, {STATUS}, base_commit TEXT NOT NULL, candidate_commit TEXT NOT NULL, test_digest TEXT NOT NULL, PRIMARY KEY(project_id,task_id,attempt_id), FOREIGN KEY(project_id,task_id) REFERENCES tasks(project_id,task_id))",
     f"CREATE TABLE runs (run_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT NOT NULL, attempt_id TEXT NOT NULL, worker_id TEXT NOT NULL, actor_id TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ({ROLE_VALUES})), {STATUS}, {_uint_column('lease_generation')}, {_uint_column('security_epoch')}, FOREIGN KEY(project_id,task_id,attempt_id) REFERENCES attempts(project_id,task_id,attempt_id))",
-    f"CREATE TABLE operations (operation_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, admission_id TEXT UNIQUE NOT NULL REFERENCES admissions(admission_id), run_id TEXT UNIQUE NOT NULL REFERENCES runs(run_id), intent TEXT NOT NULL, intent_digest TEXT NOT NULL, {STATUS}, UNIQUE(project_id,task_id,idempotency_key))",
+    "CREATE TABLE operations (operation_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, admission_id TEXT UNIQUE NOT NULL REFERENCES admissions(admission_id), run_id TEXT UNIQUE NOT NULL REFERENCES runs(run_id), intent TEXT NOT NULL, intent_digest TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('prepared','claimed')), UNIQUE(project_id,task_id,idempotency_key))",
     f"CREATE TABLE reservations (reservation_id TEXT PRIMARY KEY, operation_id TEXT NOT NULL REFERENCES operations(operation_id), window_id TEXT NOT NULL REFERENCES windows(window_id), {_uint_column('amount')}, {_bool_column('is_worker')}, UNIQUE(operation_id,window_id))",
-    "CREATE TABLE audit (event_id TEXT PRIMARY KEY, operation_id TEXT UNIQUE NOT NULL REFERENCES operations(operation_id), event TEXT NOT NULL)",
-    "CREATE TABLE outbox (outbox_id TEXT PRIMARY KEY, operation_id TEXT UNIQUE NOT NULL REFERENCES operations(operation_id), event TEXT NOT NULL)",
+    "CREATE TABLE audit (event_id TEXT PRIMARY KEY, operation_id TEXT NOT NULL REFERENCES operations(operation_id), event TEXT NOT NULL)",
+    "CREATE TABLE outbox (outbox_id TEXT PRIMARY KEY, operation_id TEXT NOT NULL REFERENCES operations(operation_id), event TEXT NOT NULL, delivery_status TEXT NOT NULL DEFAULT 'pending' CHECK(delivery_status IN ('pending','delivered')), ack_id TEXT UNIQUE REFERENCES acks(ack_id), CHECK((delivery_status='pending' AND ack_id IS NULL) OR (delivery_status='delivered' AND ack_id IS NOT NULL)))",
+    "CREATE TABLE receipt_fixtures (event_id TEXT PRIMARY KEY, document TEXT NOT NULL, digest TEXT NOT NULL)",
+    f"CREATE TABLE claims (claim_id TEXT PRIMARY KEY, operation_id TEXT UNIQUE NOT NULL REFERENCES operations(operation_id), boot_id TEXT NOT NULL, {_uint_column('utc_ns')}, {_uint_column('boottime_ns')}, audit_id TEXT UNIQUE NOT NULL REFERENCES audit(event_id), outbox_id TEXT UNIQUE NOT NULL REFERENCES outbox(outbox_id))",
+    f"CREATE TABLE inbox (event_id TEXT PRIMARY KEY REFERENCES receipt_fixtures(event_id), operation_id TEXT NOT NULL REFERENCES operations(operation_id), source TEXT NOT NULL, run_id TEXT NOT NULL, source_event_id TEXT NOT NULL, {_uint_column('sequence')}, document TEXT NOT NULL, digest TEXT NOT NULL, audit_id TEXT UNIQUE NOT NULL REFERENCES audit(event_id), outbox_id TEXT UNIQUE NOT NULL REFERENCES outbox(outbox_id), UNIQUE(source,run_id,source_event_id), UNIQUE(source,run_id,sequence), CHECK(sequence>0))",
+    f"CREATE TABLE cursors (source TEXT NOT NULL, run_id TEXT NOT NULL, operation_id TEXT UNIQUE NOT NULL REFERENCES operations(operation_id), {_uint_column('sequence')}, event_id TEXT UNIQUE NOT NULL REFERENCES inbox(event_id), PRIMARY KEY(source,run_id), CHECK(sequence>0))",
+    "CREATE TABLE acks (ack_id TEXT PRIMARY KEY, outbox_id TEXT UNIQUE NOT NULL REFERENCES outbox(outbox_id))",
 )
 
 
@@ -229,6 +258,36 @@ def _decode_intent(document):
     return intent
 
 
+def _offline_receipt(r):
+    _require(type(r) is OfflineReceipt)
+    for key in ("event_id", "source_event_id", "source", "operation_id", "project_id", "task_id",
+                "attempt_id", "run_id", "boot_id"):
+        _id(getattr(r, key))
+    for key in ("sequence", "lease_generation", "security_epoch", "observed_utc_ns", "observed_boottime_ns"):
+        _integer(getattr(r, key))
+    _require(r.sequence > 0)
+    _ascii(r.consent_revision)
+    _ascii(r.policy_revision)
+    if r.external_ref is not None:
+        _id(r.external_ref)
+    _require(type(r.outcome) is str and r.outcome in OUTCOMES)
+    _hex(r.evidence_digest, (64,))
+
+
+def _decode_receipt(document):
+    _require(type(document) is str and len(document) <= 4096)
+    data = json.loads(document)
+    _require(type(data) is dict)
+    r = OfflineReceipt(**data)
+    _offline_receipt(r)
+    _require(_json(asdict(r)) == document)
+    return r
+
+
+def _digest(document):
+    return hashlib.sha256(document.encode()).hexdigest()
+
+
 def _rows(con, table, order):
     return [dict(row) for row in con.execute(f"SELECT * FROM {table} ORDER BY {order}")]
 
@@ -239,6 +298,101 @@ def _event(intent, admission_id, clock, event_id):
             "admission_id": admission_id, "event_id": event_id}
 
 
+def _claim_event(i, aid, claim):
+    return {**_event(i, aid, claim, claim["audit_id"]), "event_type": "dispatch.claimed",
+            "claim_id": claim["claim_id"], "outcome": "unknown"}
+
+
+def _result_event(i, aid, claim, receipt, audit_id):
+    clock = {"utc_ns": receipt.observed_utc_ns, "boottime_ns": receipt.observed_boottime_ns,
+             "boot_id": receipt.boot_id}
+    return {**_event(i, aid, clock, audit_id), "event_type": "dispatch.result", "claim_id": claim["claim_id"],
+            "receipt_event_id": receipt.event_id, "source_event_id": receipt.source_event_id,
+            "source": receipt.source, "sequence": receipt.sequence, "external_ref": receipt.external_ref,
+            "outcome": receipt.outcome, "evidence_digest": receipt.evidence_digest,
+            "observed_utc_ns": receipt.observed_utc_ns, "observed_boottime_ns": receipt.observed_boottime_ns}
+
+
+def _receipt_identity(r, i):
+    fields = ("operation_id", "project_id", "task_id", "attempt_id", "run_id", "lease_generation",
+              "security_epoch", "consent_revision", "policy_revision")
+    _require(all(getattr(r, name) == getattr(i, name) for name in fields))
+
+
+def _receipt_step(r, i, claim, clock, prior):
+    _receipt_identity(r, i)
+    _require(r.boot_id == claim["boot_id"] == clock["boot_id"])
+    low_utc = prior.observed_utc_ns if prior else claim["utc_ns"]
+    low_boot = prior.observed_boottime_ns if prior else claim["boottime_ns"]
+    _require(low_utc <= r.observed_utc_ns <= clock["utc_ns"] and
+             low_boot <= r.observed_boottime_ns <= clock["boottime_ns"])
+    _require(r.sequence == (prior.sequence + 1 if prior else 1))
+    _require(prior is None or (prior.source == r.source and prior.outcome == "unknown"))
+    if prior and prior.external_ref is not None:
+        _require(r.external_ref == prior.external_ref)
+    if r.outcome in {"confirmed-succeeded", "confirmed-failed"}:
+        _require(r.external_ref is not None)
+    elif r.outcome == "confirmed-not-started":
+        _require(r.external_ref is None and (prior is None or prior.external_ref is None))
+
+
+def _event_pairs(rows):
+    """Index event pairs by audit ID, and reject orphaned copies."""
+    pairs = {}
+    by_id = {r["event_id"]: r for r in rows["audit"]}
+    for outbox in rows["outbox"]:
+        _id(outbox["outbox_id"])
+        event = json.loads(outbox["event"])
+        _require(type(event) is dict)
+        eid = event.get("event_id")
+        _id(eid)
+        audit = by_id.pop(eid, None)
+        _require(audit is not None and audit["operation_id"] == outbox["operation_id"]
+                 and audit["event"] == outbox["event"])
+        pairs[eid] = (audit, outbox, event)
+    _require(not by_id)
+    return pairs
+
+
+def _take_event(pairs, audit_id, outbox_id, op, expected):
+    pair = pairs.pop(audit_id, None)
+    _require(pair is not None)
+    audit, outbox, _ = pair
+    _require(outbox["outbox_id"] == outbox_id and audit["operation_id"] == op and audit["event"] == _json(expected))
+
+
+def _event_capacity(con):
+    for table in ("audit", "outbox"):
+        _require(con.execute(f"SELECT count(*) FROM {table}").fetchone()[0] < MAX_ROWS)
+
+
+@contextmanager
+def _mutation(con):
+    """After policy checks only, classify durable-write failures and roll back."""
+    try:
+        yield
+        _validate_state(con)
+    except Exception:
+        raise LedgerStorageError("offline ledger storage failed") from None
+
+
+def _append_event(con, op, audit_id, outbox_id, event):
+    doc = _json(event)
+    _require(con.execute("INSERT INTO audit VALUES (?,?,?)", (audit_id, op, doc)).rowcount == 1)
+    _require(con.execute("INSERT INTO outbox (outbox_id,operation_id,event) VALUES (?,?,?)", (outbox_id, op, doc)).rowcount == 1)
+
+
+def _claim_response(row, status):
+    return {"status": status, "operation_id": row["operation_id"], "claim_id": row["claim_id"],
+            "audit_id": row["audit_id"], "outbox_id": row["outbox_id"], "dispatch_allowed": False}
+
+
+def _result_response(row, receipt, status):
+    return {"status": status, "operation_id": receipt.operation_id, "event_id": receipt.event_id,
+            "audit_id": row["audit_id"], "outbox_id": row["outbox_id"], "outcome": receipt.outcome,
+            "dispatch_allowed": False}
+
+
 def _validate_state(con):
     """Check the complete WP1A state, including invariants beyond SQLite FKs.
 
@@ -246,7 +400,7 @@ def _validate_state(con):
     No receipt or new reservation is safe on a partially persisted history.
     """
     tables = ("clock", "security", "windows", "admissions", "tasks", "attempts", "runs",
-              "operations", "reservations", "audit", "outbox")
+              "operations", "reservations", "audit", "outbox", "receipt_fixtures", "claims", "inbox", "cursors", "acks")
     rows = {}
     for table in tables:
         _require(con.execute(f"SELECT count(*) FROM {table}").fetchone()[0] <= MAX_ROWS)
@@ -281,8 +435,28 @@ def _validate_state(con):
     tasks = {(r["project_id"], r["task_id"]): r for r in rows["tasks"]}
     attempts = {(r["project_id"], r["task_id"], r["attempt_id"]): r for r in rows["attempts"]}
     runs = {r["run_id"]: r for r in rows["runs"]}
-    audits = {r["operation_id"]: r for r in rows["audit"]}
-    outboxes = {r["operation_id"]: r for r in rows["outbox"]}
+    pairs = _event_pairs(rows)
+    prepared = {}
+    for eid, (audit, outbox, event) in pairs.items():
+        if event.get("event_type") == "dispatch.prepared":
+            _require(audit["operation_id"] not in prepared)
+            prepared[audit["operation_id"]] = (eid, outbox["outbox_id"], event)
+    fixtures = {}
+    for f in rows["receipt_fixtures"]:
+        r = _decode_receipt(f["document"])
+        _require(r.event_id == f["event_id"] and _digest(f["document"]) == f["digest"])
+        fixtures[r.event_id] = f
+    claims = {r["operation_id"]: r for r in rows["claims"]}
+    inbox = {}
+    for r in rows["inbox"]:
+        inbox.setdefault(r["operation_id"], []).append(r)
+    cursors = {r["operation_id"]: r for r in rows["cursors"]}
+    deliveries = {r["outbox_id"]: r for r in rows["outbox"]}
+    for ack in rows["acks"]:
+        _id(ack["ack_id"])
+        row = deliveries.pop(ack["outbox_id"], None)
+        _require(row is not None and row["delivery_status"] == "delivered" and row["ack_id"] == ack["ack_id"])
+    _require(all(r["delivery_status"] == "pending" and r["ack_id"] is None for r in deliveries.values()))
     reservations = {}
     totals = {}
     for r in rows["reservations"]:
@@ -305,13 +479,13 @@ def _validate_state(con):
         key = (i.project_id, i.task_id)
         attempt_key = (*key, i.attempt_id)
         aid = r["admission_id"]
-        _require((r["operation_id"], r["project_id"], r["task_id"], r["idempotency_key"], r["run_id"], r["status"])
-                 == (op, *key, i.idempotency_key, i.run_id, "prepared"))
+        _require((r["operation_id"], r["project_id"], r["task_id"], r["idempotency_key"], r["run_id"])
+                 == (op, *key, i.idempotency_key, i.run_id))
+        _require(r["status"] in {"prepared", "claimed"})
         _require(r["intent_digest"] == hashlib.sha256(r["intent"].encode()).hexdigest())
         _require(aid in admissions and aid not in used)
         a, consumed = admissions[aid]
-        _require(consumed and a.intent == i and not a.revoked and a.current_generation == i.lease_generation
-                 and security["epoch"] == i.security_epoch and not security["locked"])
+        _require(consumed and a.intent == i and a.current_generation == i.lease_generation)
         used.add(aid)
         # Consume each expected child once, then reject missing or orphan rows.
         _require(key in tasks and attempt_key in attempts and i.run_id in runs)
@@ -322,22 +496,47 @@ def _validate_state(con):
                  i.role, "prepared", i.lease_generation, i.security_epoch))
         expected_bounds = {b.window_id: (b.amount, int(i.role not in MANAGERS)) for b in i.bounds}
         _require(reservations.pop(op, None) == expected_bounds)
-        _require(op in audits and op in outboxes)
-        audit, outbox = audits.pop(op), outboxes.pop(op)
-        _id(audit["event_id"])
-        _id(outbox["outbox_id"])
-        _require(audit["event"] == outbox["event"] and type(audit["event"]) is str)
-        event = json.loads(audit["event"])
-        _require(type(event) is dict)
+        _require(op in prepared)
+        eid, oid, event = prepared.pop(op)
         sample = ClockSample(event.get("boot_id"), event.get("utc_ns"), event.get("boottime_ns"))
         _clock(sample)
         _require(sample.boot_id == a.boot_id == clock["boot_id"] and sample.utc_ns <= clock["utc_ns"]
                  and sample.boottime_ns <= clock["boottime_ns"] and sample.utc_ns < a.expires_utc_ns
                  and sample.boottime_ns < a.expires_boottime_ns)
-        _require(audit["event"] == _json(_event(i, aid, asdict(sample), audit["event_id"])))
+        _take_event(pairs, eid, oid, op, _event(i, aid, asdict(sample), eid))
         active = {w.window_id for w in windows.values() if w.pool_id == i.pool_id and w.start_utc_ns <= sample.utc_ns < w.end_utc_ns}
         _require(active == set(expected_bounds))
-    _require(not any((tasks, attempts, runs, reservations, audits, outboxes)))
+        claim = claims.pop(op, None)
+        chain = inbox.pop(op, [])
+        cursor = cursors.pop(op, None)
+        if r["status"] == "prepared":
+            _require(claim is None and not chain and cursor is None)
+            continue
+        _require(claim is not None)
+        _id(claim["claim_id"])
+        claim_time = ClockSample(claim["boot_id"], claim["utc_ns"], claim["boottime_ns"])
+        _clock(claim_time)
+        _require(claim_time.boot_id == sample.boot_id and sample.utc_ns <= claim_time.utc_ns <= clock["utc_ns"]
+                 and sample.boottime_ns <= claim_time.boottime_ns <= clock["boottime_ns"]
+                 and claim_time.utc_ns < a.expires_utc_ns and claim_time.boottime_ns < a.expires_boottime_ns)
+        _take_event(pairs, claim["audit_id"], claim["outbox_id"], op, _claim_event(i, aid, claim))
+        prior = None
+        for record in sorted(chain, key=lambda row: row["sequence"]):
+            rr = _decode_receipt(record["document"])
+            f = fixtures.get(rr.event_id)
+            _require(f is not None and (f["document"], f["digest"]) == (record["document"], record["digest"]))
+            _require((record["event_id"], record["operation_id"], record["source"], record["run_id"],
+                      record["source_event_id"], record["sequence"]) ==
+                     (rr.event_id, op, rr.source, rr.run_id, rr.source_event_id, rr.sequence))
+            _receipt_step(rr, i, claim, clock, prior)
+            _take_event(pairs, record["audit_id"], record["outbox_id"], op,
+                        _result_event(i, aid, claim, rr, record["audit_id"]))
+            prior = rr
+        if prior is None:
+            _require(cursor is None)
+        else:
+            _require(cursor is not None and tuple(cursor.values()) == (prior.source, prior.run_id, op, prior.sequence, prior.event_id))
+    _require(not any((tasks, attempts, runs, reservations, pairs, prepared, claims, inbox, cursors)))
     _require(used == {aid for aid, (_, consumed) in admissions.items() if consumed})
 
 
@@ -398,7 +597,8 @@ class Ledger:
         with os.fdopen(os.open(self.db, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
             header = stream.read(100)
         _require(header.startswith(b"SQLite format 3\0") and header[18:20] == b"\1\1"
-                 and int.from_bytes(header[68:72], "big") == APP_ID)
+                 and int.from_bytes(header[68:72], "big") == APP_ID
+                 and int.from_bytes(header[60:64], "big") == SCHEMA_VERSION)
 
     @contextmanager
     def _transaction(self, *, create=False, write=True):
@@ -447,12 +647,13 @@ class Ledger:
 
     def _seed_offline_fixture(self, *, clock: ClockSample, windows: tuple[WindowLimit, ...],
                               admissions: tuple[OfflineAdmission, ...], security_epoch: int = 1,
-                              locked: bool = False) -> None:
+                              locked: bool = False, receipts: tuple[OfflineReceipt, ...] = ()) -> None:
         _clock(clock)
         _integer(security_epoch)
         _boolean(locked)
         _tuple(windows, WindowLimit)
         _tuple(admissions, OfflineAdmission)
+        _tuple(receipts, OfflineReceipt)
         # Bound aggregate work before materializing any serialized admissions.
         total_bounds = 0
         for a in admissions:
@@ -468,6 +669,11 @@ class Ledger:
             _admission(a)
             _require(all(b.window_id in by_id and by_id[b.window_id].pool_id == a.intent.pool_id for b in a.intent.bounds))
         _require(len({a.admission_id for a in admissions}) == len(admissions))
+        for r in receipts:
+            _offline_receipt(r)
+        _require(len({r.event_id for r in receipts}) == len(receipts))
+        # All string fields and aggregate counts were bounded before serialization.
+        receipt_docs = [(r.event_id, _json(asdict(r))) for r in receipts]
         with self._transaction() as con:
             _require(all(con.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is None
                          for table in ("clock", "security", "windows", "admissions", "operations", "tasks")))
@@ -477,6 +683,7 @@ class Ledger:
             con.executemany("INSERT INTO admissions VALUES (?,?,?,?,?,?,?,0)", [
                 (a.admission_id, _document(a.intent), a.boot_id, a.expires_utc_ns,
                  a.expires_boottime_ns, a.current_generation, a.revoked) for a in admissions])
+            con.executemany("INSERT INTO receipt_fixtures VALUES (?,?,?)", [(eid, doc, _digest(doc)) for eid, doc in receipt_docs])
 
     def _observe_offline_clock(self, sample: ClockSample) -> None:
         _clock(sample)
@@ -493,7 +700,8 @@ class Ledger:
     @staticmethod
     def _receipt(con, intent, status):
         reservations = [r[0] for r in con.execute("SELECT reservation_id FROM reservations WHERE operation_id=? ORDER BY reservation_id", (intent.operation_id,))]
-        outbox = [r[0] for r in con.execute("SELECT outbox_id FROM outbox WHERE operation_id=? ORDER BY outbox_id", (intent.operation_id,))]
+        outbox = [r["outbox_id"] for r in con.execute("SELECT outbox_id,event FROM outbox WHERE operation_id=? ORDER BY outbox_id", (intent.operation_id,))
+                  if json.loads(r["event"])["event_type"] == "dispatch.prepared"]
         return {"status": status, "operation_id": intent.operation_id, "project_id": intent.project_id,
                 "task_id": intent.task_id, "attempt_id": intent.attempt_id, "run_id": intent.run_id,
                 "reservation_ids": reservations, "outbox_ids": outbox, "dispatch_allowed": False}
@@ -534,6 +742,7 @@ class Ledger:
                 if worker:
                     _require(w["worker_spent"] + workers + bound.amount <= w["cap"] - w["manager_reserve"])
             _require(con.execute("SELECT COUNT(*) FROM operations").fetchone()[0] < MAX_ROWS)
+            _event_capacity(con)
             # All policy, quota and conflict checks precede this boundary.
             # Any failure during persistence is a storage failure, not a
             # policy denial. The enclosing transaction rolls back every row.
@@ -557,9 +766,97 @@ class Ledger:
         eid = uuid4().hex
         event = _event(intent, admission_id, clock, eid)
         con.execute("INSERT INTO audit VALUES (?,?,?)", (eid, intent.operation_id, _json(event)))
-        con.execute("INSERT INTO outbox VALUES (?,?,?)", (uuid4().hex, intent.operation_id, _json(event)))
+        con.execute("INSERT INTO outbox (outbox_id,operation_id,event) VALUES (?,?,?)", (uuid4().hex, intent.operation_id, _json(event)))
         _validate_state(con)
         return self._receipt(con, intent, "prepared")
+
+    def claim_offline(self, operation_id: str, claim_id: str) -> dict:
+        _id(operation_id)
+        _id(claim_id)
+        with self._transaction() as con:
+            old = con.execute("SELECT * FROM claims WHERE operation_id=? OR claim_id=?", (operation_id, claim_id)).fetchall()
+            if old:
+                if len(old) == 1 and (old[0]["operation_id"], old[0]["claim_id"]) == (operation_id, claim_id):
+                    return _claim_response(old[0], "duplicate")
+                raise LedgerConflict("offline ledger conflict")
+            op = con.execute("SELECT * FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
+            _require(op is not None and op["status"] == "prepared")
+            i = _decode_intent(op["intent"])
+            a = con.execute("SELECT * FROM admissions WHERE admission_id=?", (op["admission_id"],)).fetchone()
+            clock = con.execute("SELECT * FROM clock").fetchone()
+            security = con.execute("SELECT * FROM security").fetchone()
+            _require(a is not None and a["used"] and a["intent"] == op["intent"] and not a["revoked"]
+                     and a["current_generation"] == i.lease_generation and clock["trusted"]
+                     and not security["locked"] and security["epoch"] == i.security_epoch)
+            _require(clock["boot_id"] == a["boot_id"] and clock["utc_ns"] < a["expires_utc_ns"]
+                     and clock["boottime_ns"] < a["expires_boottime_ns"])
+            _event_capacity(con)
+            claim = {"claim_id": claim_id, "operation_id": operation_id, "boot_id": clock["boot_id"],
+                     "utc_ns": clock["utc_ns"], "boottime_ns": clock["boottime_ns"],
+                     "audit_id": uuid4().hex, "outbox_id": uuid4().hex}
+            with _mutation(con):
+                _append_event(con, operation_id, claim["audit_id"], claim["outbox_id"], _claim_event(i, op["admission_id"], claim))
+                con.execute("INSERT INTO claims VALUES (?,?,?,?,?,?,?)", tuple(claim.values()))
+                con.execute("UPDATE operations SET status='claimed' WHERE operation_id=?", (operation_id,))
+                return _claim_response(claim, "claimed")
+
+    def record_offline_receipt(self, receipt: OfflineReceipt) -> dict:
+        _offline_receipt(receipt)
+        doc = _json(asdict(receipt))
+        with self._transaction() as con:
+            prior = con.execute("SELECT * FROM inbox WHERE event_id=? OR (source=? AND run_id=? AND (source_event_id=? OR sequence=?))",
+                                (receipt.event_id, receipt.source, receipt.run_id, receipt.source_event_id, receipt.sequence)).fetchall()
+            if prior:
+                if len(prior) == 1 and prior[0]["document"] == doc:
+                    return _result_response(prior[0], receipt, "duplicate")
+                raise LedgerConflict("offline ledger conflict")
+            f = con.execute("SELECT * FROM receipt_fixtures WHERE event_id=?", (receipt.event_id,)).fetchone()
+            _require(f is not None and (f["document"], f["digest"]) == (doc, _digest(doc)))
+            op = con.execute("SELECT * FROM operations WHERE operation_id=?", (receipt.operation_id,)).fetchone()
+            _require(op is not None and op["status"] == "claimed")
+            i = _decode_intent(op["intent"])
+            claim = con.execute("SELECT * FROM claims WHERE operation_id=?", (receipt.operation_id,)).fetchone()
+            clock = con.execute("SELECT * FROM clock").fetchone()
+            cur = con.execute("SELECT * FROM cursors WHERE operation_id=?", (receipt.operation_id,)).fetchone()
+            previous = None
+            if cur:
+                previous = _decode_receipt(con.execute("SELECT document FROM inbox WHERE event_id=?", (cur["event_id"],)).fetchone()[0])
+                if receipt.sequence <= previous.sequence or previous.outcome != "unknown":
+                    raise LedgerConflict("offline ledger conflict")
+            _receipt_step(receipt, i, claim, clock, previous)
+            _event_capacity(con)
+            row = {"event_id": receipt.event_id, "operation_id": receipt.operation_id, "source": receipt.source,
+                   "run_id": receipt.run_id, "source_event_id": receipt.source_event_id, "sequence": receipt.sequence,
+                   "document": doc, "digest": _digest(doc), "audit_id": uuid4().hex, "outbox_id": uuid4().hex}
+            with _mutation(con):
+                _append_event(con, receipt.operation_id, row["audit_id"], row["outbox_id"],
+                              _result_event(i, op["admission_id"], claim, receipt, row["audit_id"]))
+                con.execute("INSERT INTO inbox VALUES (?,?,?,?,?,?,?,?,?,?)", tuple(row.values()))
+                if cur is None:
+                    con.execute("INSERT INTO cursors VALUES (?,?,?,?,?)", (receipt.source, receipt.run_id, receipt.operation_id,
+                                receipt.sequence, receipt.event_id))
+                else:
+                    con.execute("UPDATE cursors SET sequence=?,event_id=? WHERE operation_id=?", (receipt.sequence, receipt.event_id, receipt.operation_id))
+                return _result_response(row, receipt, "recorded")
+
+    def ack_offline_outbox(self, outbox_id: str, ack_id: str) -> dict:
+        _id(outbox_id)
+        _id(ack_id)
+        with self._transaction() as con:
+            old = con.execute("SELECT * FROM acks WHERE outbox_id=? OR ack_id=?", (outbox_id, ack_id)).fetchall()
+            if old:
+                if len(old) != 1 or (old[0]["outbox_id"], old[0]["ack_id"]) != (outbox_id, ack_id):
+                    raise LedgerConflict("offline ledger conflict")
+                status = "duplicate"
+            else:
+                _require(con.execute("SELECT 1 FROM outbox WHERE outbox_id=?", (outbox_id,)).fetchone() is not None)
+                _require(con.execute("SELECT count(*) FROM acks").fetchone()[0] < MAX_ROWS)
+                with _mutation(con):
+                    _require(con.execute("INSERT INTO acks VALUES (?,?)", (ack_id, outbox_id)).rowcount == 1)
+                    _require(con.execute("UPDATE outbox SET delivery_status='delivered',ack_id=? WHERE outbox_id=? AND delivery_status='pending' AND ack_id IS NULL",
+                                         (ack_id, outbox_id)).rowcount == 1)
+                status = "acknowledged"
+            return {"status": status, "outbox_id": outbox_id, "ack_id": ack_id, "dispatch_allowed": False}
 
     @staticmethod
     def _reserved(con, window_id):
@@ -577,8 +874,10 @@ class Ledger:
             for table, order in (("tasks", "project_id,task_id"), ("attempts", "project_id,task_id,attempt_id"),
                                  ("runs", "run_id"), ("admissions", "admission_id"), ("windows", "window_id"),
                                  ("reservations", "reservation_id"), ("operations", "operation_id"),
-                                 ("audit", "event_id"), ("outbox", "outbox_id")):
+                                 ("audit", "event_id"), ("outbox", "outbox_id"), ("claims", "claim_id"),
+                                 ("inbox", "source,run_id,sequence"), ("cursors", "source,run_id"), ("acks", "ack_id")):
                 result[table] = _rows(con, table, order)
+            result["receipt_fixtures"] = [dict(r) for r in con.execute("SELECT event_id,digest FROM receipt_fixtures ORDER BY event_id")]
             for table in ("clock", "security"):
                 row = con.execute(f"SELECT * FROM {table}").fetchone()
                 result[table] = dict(row) if row else None
@@ -592,11 +891,26 @@ class Ledger:
                 i = json.loads(a.pop("intent"))
                 a.update(used=bool(a["used"]), revoked=bool(a["revoked"]), epoch=i["security_epoch"],
                          generation=i["lease_generation"], intent=i)
+            claims = {c["operation_id"]: c for c in result["claims"]}
+            latest = {}
+            for r in result["inbox"]:
+                r.update(json.loads(r.pop("document")))
+                latest[r["operation_id"]] = r
             for o in result["operations"]:
                 o["intent"] = json.loads(o["intent"])
+                claim = claims.get(o["operation_id"])
+                r = latest.get(o["operation_id"])
+                o.update(claim_id=claim["claim_id"] if claim else None,
+                         outcome=r["outcome"] if r else ("unknown" if claim else None),
+                         source=r["source"] if r else None, external_ref=r["external_ref"] if r else None)
+                if claim:
+                    claim.update(outcome=o["outcome"], source=o["source"], external_ref=o["external_ref"])
             for r in result["reservations"]:
                 r["is_worker"] = bool(r["is_worker"])
             for table in ("audit", "outbox"):
                 for row in result[table]:
                     row.update(json.loads(row.pop("event")))
+                    row["audit_id"] = row["event_id"]
+            for row in result["outbox"]:
+                row["status"] = row["delivery_status"]
             return result
