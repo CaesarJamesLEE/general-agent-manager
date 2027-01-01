@@ -1,0 +1,23 @@
+schema_version = 1
+# All profiles inherit this minimum. No profile is installed by the harness.
+base = ["framework", "protocols", "cli", "api", "plugin_loader", "p0_controls"]
+p0_removable = false
+grants_on_install = false
+missing = "Unavailable"
+unverified = "Disabled"
+records = ["manifest", "lockfile"]
+update = "manual_or_user_configured_tracking"
+change = ["validate", "snapshot", "isolated_acceptance", "restore_on_failure"]
+review = ["dependencies", "versions", "capabilities", "risks"]
+operations = ["switch", "uninstall", "export", "import"]
+preserve = ["revocations", "security_lock", "policy", "tests", "source_versions", "evidence"]
+restore_grants = false
+
+[profiles.core_only]
+components = []
+
+[profiles.default]
+components = ["web", "cli_tools", "provider_plugin", "git_plugin", "ci_plugin", "harness", "skills", "themes"]
+
+[profiles.custom]
+select = ["plugin", "adapter", "harness", "skill", "interface"]

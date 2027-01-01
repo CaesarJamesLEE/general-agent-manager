@@ -1,0 +1,7 @@
+id,capability,observation,status
+git,Version control,Git 2.56.1 with SHA-1 and an unborn stable branch,observed
+python,Standard library,Python 3.11 through 3.14 with tomllib available,observed
+legacy,Interpreter compatibility,Python 3.10 lacks the required standard library TOML reader,unsupported
+docker,Local container smoke,Docker executable unavailable,blocked
+actions,Hosted CI,Requires a published commit and hosted execution,not_run
+product,Runtime and acceptance,No implementation or earlier tests,not_run

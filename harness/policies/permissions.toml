@@ -1,0 +1,48 @@
+schema_version = 1
+default_access = "deny"
+plugin_classes = ["core", "community"]
+plugin_sandbox = "docker"
+host_operations = "broker_only"
+raw_credentials = false
+host_socket = false
+privileged_plugins = false
+protected_acceptance_writers = ["tester"]
+
+[assistant]
+access = "scoped_read_only"
+manager_events = ["requirements.changed"]
+explicit_user_edit_required = true
+dispatch = false
+
+[general_manager]
+authorization = "explicit_scoped_operator"
+transport = "local-gam-cli"
+enforce_core_policy = true
+exclusive_lease = true
+stale_lease_action = "deny"
+allow_capability_escalation = false
+background_schedule_authorized = false
+
+[network]
+channels = ["information", "dependency", "git_ci", "inference"]
+validate = ["destination", "redirects", "bytes", "rate", "time", "media_type", "data_class"]
+execute_downloads = false
+default_egress = "deny"
+typed_brokers_only = true
+freeform_proxy = false
+raw_credential_forwarding = false
+untrusted_content_authorizes_actions = false
+cache_scope_isolation = true
+cache_writes_by_workers = false
+protected_destination_access = false
+broker_unavailable = "deny"
+
+[runtime_authority]
+agent_can_edit_trusted_state = false
+provider_transport_isolation_required = true
+candidate_can_modify_trusted_controller = false
+provider_transport_grants_tool_egress = false
+trusted_test_driver_external_to_candidate = true
+watchdog_independent = true
+revoke_before_replacement = true
+unknown_external_outcome = "reconcile_or_block"

@@ -1,0 +1,34 @@
+schema_version = 1
+independent_tester = true
+protect_acceptance = true
+local = ["format", "lint", "type_check", "unit", "smoke"]
+future_ci = ["unit", "integration", "e2e", "contract", "regression", "security", "build", "release_conditions"]
+require_matching_commit = true
+require_matching_revision = true
+missing_evidence = "block"
+fixture_counts_as_live_run = false
+
+[p0]
+priority = "P0"
+shift_left = true
+threat_model_before_code = true
+independent_acceptance_before_code = true
+negative_tests_before_code = true
+security_controls_with_feature = true
+mandatory_regression_before_merge = true
+test_oracle_validation = true
+skip_or_unknown = "block"
+unresolved_material_security_risk = "block"
+allow_token_quality_tradeoff = false
+deterministic_first = true
+
+[runtime_admission]
+preflight = ["provider_login", "provider_capability", "git", "docker", "tmux", "budget", "ci", "p0_controls"]
+missing_preflight = "block_dispatch"
+offline_proof_before_real_agent = true
+require_initial_budget_reservation = true
+require_sandbox_and_authorization = true
+require_atomic_outbox_and_inbox = true
+require_stop_and_fencing = true
+require_independent_test_driver = true
+unknown_limit = "deny"

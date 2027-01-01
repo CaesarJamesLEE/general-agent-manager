@@ -1,0 +1,11 @@
+schema_version = 1
+id = "release"
+mode = "planned"
+# Preview and stable are separate routes after feature acceptance.
+steps = [
+  { id = "integrate", role = "reviewer", needs = [], outcome = "Merge the verified attempt PR into test after checking the target again." },
+  { id = "feature", role = "project-manager", needs = ["integrate"], outcome = "Squash the accepted feature and verified dependencies from test into dev." },
+  { id = "preview", role = "reviewer", needs = ["feature"], outcome = "Verify the preview tree, squash dev into main, and tag the prerelease." },
+  { id = "milestone", role = "reviewer", needs = ["feature"], outcome = "Verify every stable gate and squash the approved milestone from dev into stable." },
+  { id = "stable-release", role = "reviewer", needs = ["milestone"], outcome = "Verify the final tree, squash stable into main, and tag the release." },
+]

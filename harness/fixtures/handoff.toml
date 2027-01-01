@@ -1,0 +1,28 @@
+# Synthetic static example. The payload reference names the table below.
+[event]
+schema_version = 1
+event_id = "event-001"
+source_event_id = "source-001"
+sequence = 1
+scope = "project:sample"
+task_id = "task-001"
+attempt_id = "attempt-001"
+run_id = "run-001"
+source = "broker"
+event_type = "agent.handoff"
+observed_at = "2027-01-01T00:00:00Z"
+payload_ref = "handoff"
+
+[handoff]
+task_id = "task-001"
+attempt_id = "attempt-001"
+run_id = "run-001"
+from_role = "tester"
+to_role = "project-manager"
+status = "blocked"
+summary = "The isolated test environment is unavailable."
+changes = []
+test_result = "not_run"
+evidence = []
+blocker = "Missing test environment"
+next = "Confirm availability before retrying."

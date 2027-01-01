@@ -1,0 +1,45 @@
+schema_version = 1
+# Illustrative policy for future checks. No provider is enabled.
+mode = "limited"
+timezone = "UTC"
+daily_weekly_quota_share = "1/7"
+native_windows = ["five_hour", "weekly", "provider_specific"]
+short_reset_refreshes_daily_cap = false
+prefer_expiring_quota = true
+manager_first = true
+warning_ratio = 0.80
+atomic_reservations = true
+unknown_upper_bound = "deny"
+on_exhausted = "checkpoint_pause_notify"
+allow_extra_paid_api = false
+
+[manager]
+reserve_ratio = 0.25
+reserve_inside_cap = true
+
+[custom]
+user_defined_limits = true
+
+[unlimited]
+explicit_opt_in = true
+disable_only_selected_limits = true
+monitor_usage = true
+enforce_provider_limits = true
+
+[reset_boost]
+enabled = false
+prior_authorization_required = true
+verified_available_quota_required = true
+preserve_api_caps = true
+on_expiry_or_stale_data = "normal"
+any_trigger = ["near_periodic_reset", "verified_announcement"]
+normal_requires_announcement = false
+periodic_requires_ample_balance = true
+requires = ["verified_scope", "authorized_tasks", "security_unlocked", "finite_expiry"]
+temporary_changes = ["qualified_model_quality", "parallelism", "best_of_n"]
+preserve = ["money", "native_limits", "pool_isolation", "manager_reserve", "quality_gates"]
+borrow_future_quota = false
+revert = ["revoked", "expired", "stale", "withdrawn"]
+pause = ["insufficient_quota", "unknown_quota"]
+priority = ["security_sleep", "pause", "normal"]
+recheck_on_restart = true

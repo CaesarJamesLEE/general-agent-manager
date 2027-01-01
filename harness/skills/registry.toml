@@ -1,0 +1,5 @@
+schema_version = 1
+automatic_install = false
+lockfile = "skills/lock.toml"
+required_metadata = ["name", "version", "source", "license", "hash", "roles", "permissions", "usage_ref"]
+skills = []

@@ -1,0 +1,53 @@
+schema_version = 1
+authority = "authenticated_user"
+mode = "explicit_opt_in"
+choice = "per_item"
+warning = "Freedom has a cost."
+never_infer_from = [
+  "login", "silence", "preselection", "installation", "ignored_notification",
+  "other_purpose", "provider_reply", "untrusted_input",
+]
+new_risk_requires_consent = true
+audit = "protected_versioned_ledger"
+
+[center]
+clients = ["web", "cli"]
+states = ["Allowed", "Denied", "Pending", "Expired", "Revoked"]
+fields = [
+  "grantor", "agent_or_plugin", "operation", "scope", "purpose", "data_types", "destination",
+  "expiry", "policy_source", "history", "last_action", "risk", "impact", "consent_version",
+]
+actions = ["inspect", "modify", "revoke"]
+
+[operation]
+verify = ["identity", "run", "role", "actual_target", "actual_effect", "generation"]
+combine = "intersection"
+intersection = [
+  "user_grant", "workspace", "project", "task", "model", "provider", "worker",
+  "scope", "lease", "data_class", "budget", "operation", "target",
+]
+unknown = "deny"
+recheck = "before_each_effect"
+atomic_intent = ["operation_id", "consent_version", "policy_version", "lease_generation"]
+
+[lease]
+short_lived = true
+delegable = false
+limits = [
+  "single_use", "deadline", "task_completion", "task_cancellation",
+  "project", "resource", "operation", "purpose",
+]
+expiry = "earliest"
+revoke = ["increment_generation", "deny_immediately"]
+
+[credentials]
+vault_enabled = false
+credential_broker_enabled = false
+unverified = "Disabled"
+provider_login_requires_consent = true
+provider_login_grants_vault = false
+purpose_consent_required = true
+allowed_operations = ["sign", "authenticate"]
+returns = "result_only"
+agent_secret_access = false
+forbid_secrets_in = ["toml", "context", "logs", "audit", "exports", "handoffs"]

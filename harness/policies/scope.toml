@@ -1,0 +1,7 @@
+schema_version = 1
+levels = ["workspace", "project", "task", "agent", "attempt", "run"]
+default_access = "deny"
+enforce_each_request = true
+cross_workspace_reads = false
+isolate = ["data", "memory", "credentials", "cache", "evidence"]
+external_projects = false

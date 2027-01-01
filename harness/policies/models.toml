@@ -1,0 +1,19 @@
+schema_version = 1
+enabled_providers = []
+default_action = "deny"
+fallback_requires = ["scope", "data_permission", "capability", "context", "quality", "budget"]
+allow_automatic_purchase = false
+allow_quality_downgrade = false
+exhaustion = "pause_and_notify"
+selection = ["capability", "scope", "quality", "cost", "deadline"]
+usage_history_days = 30
+protect_active_and_recovery_evidence = true
+
+[general_manager]
+preferred_operator = "openai-dot"
+transport = "local-gam-cli"
+native_external_agent_adapter = false
+qualified_backup_allowed = true
+exclusive_lease = true
+unknown_usage = "unknown"
+external_agent_research_earliest = "v0.5"
