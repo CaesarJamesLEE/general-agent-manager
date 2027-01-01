@@ -1,0 +1,14 @@
+schema_version = 1
+id = "development"
+mode = "planned"
+steps = [
+  { id = "M0", role = "project-manager", needs = [], outcome = "Verify the baseline, validation image and CI with independent evidence." },
+  { id = "M1", role = "tester", needs = ["M0"], outcome = "Freeze risks, trust boundaries, consent, contracts, independent acceptance, denial tests and restore points before product work." },
+  { id = "M2a", role = "tester", needs = ["M1"], outcome = "Prove offline P0 admission, isolation, reservation, atomic dispatch, protected tests, stop, revocation, security sleep and recovery without a real worker or model." },
+  { id = "M2b", role = "coder", needs = ["M2a"], outcome = "Verify live preflight and a separately authorized qualified runtime, including observed reconnect, cancel and recovery." },
+  { id = "M3", role = "coder", needs = ["M1", "M2b"], outcome = "Trace Git promotion with protected acceptance, independent oracle validation, security checks and failure rejection." },
+  { id = "M4", role = "coder", needs = ["M1", "M2b"], outcome = "Reconcile telemetry, profiles, reset announcements, account observations and bounded Boost within hard limits." },
+  { id = "M5", role = "coder", needs = ["M1", "M2b", "M4"], outcome = "Verify bounded task context, scoped queries, manager failover and idempotent triggers." },
+  { id = "M6", role = "coder", needs = ["M1", "M2b", "M3", "M4", "M5"], outcome = "Compare live clients, consent and data flows, context facts, reset status and the authorized Dot CLI path." },
+  { id = "M7", role = "reviewer", needs = ["M0", "M1", "M2a", "M2b", "M3", "M4", "M5", "M6"], outcome = "Verify a self-managed change, all mandatory criteria, regressions and recovery." },
+]

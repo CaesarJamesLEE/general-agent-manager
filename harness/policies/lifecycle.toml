@@ -1,0 +1,52 @@
+schema_version = 1
+states = [
+  "Queued", "Ready", "Starting", "Running", "Verifying", "Accepted", "Failed",
+  "Blocked", "Paused", "Sleeping", "Offline", "Unknown", "Canceled", "Security-Locked",
+]
+revocation = ["fence_immediately", "stop_interruptible", "reconcile_irreversible", "report"]
+owned = ["process_groups", "containers", "cgroups", "tmux_sessions"]
+
+[clock]
+owner = "trusted_core"
+disconnect_minutes = 3
+pause_minutes = 12
+comparison = "strictly_greater"
+user_configurable = true
+persist = [
+  "limits", "utc_deadlines", "time_zone", "boot_id", "last_contact", "pause_start",
+  "budget_windows", "reservations", "revocations", "security_lock",
+]
+elapsed = "monotonic_or_boottime"
+uncertain = ["no_extension", "no_quota_reset", "no_new_high_risk_grant"]
+
+[disconnect]
+on_timeout = ["fail_attempt", "signal_stop", "revoke_all", "disconnect"]
+reachable = "verify_termination"
+unreachable = "Unknown"
+replacement_requires = ["local_fence", "service_fence", "reconciled_effects", "fresh_admission"]
+unsafe_replacement = "block"
+
+[pause]
+target = "attempt_owned_only"
+on_timeout = ["checkpoint", "terminal_C-c", "bounded_wait", "force_stop", "verify_exit", "release_resources"]
+wake = "event_after_readmission"
+model_polling = false
+
+[security]
+trigger = "any_security_incident"
+scope = "global"
+response = [
+  "persist_lock", "revoke_all", "stop_all_tasks", "sleep_all_agents",
+  "last_confirmed_checkpoint", "preserve_evidence", "notify_user",
+]
+keep_running = ["watchdog", "policy", "audit"]
+unlock = "authenticated_user_only"
+wake = "authenticated_user_only"
+unlock_implies_wake = false
+readmission_required = true
+cannot_unlock = ["restart", "restore", "ordinary_event", "manager", "agent", "unlimited"]
+
+[storage]
+faults = ["disk_full", "sqlite_unwritable", "audit_failure", "checkpoint_failure", "missing_evidence"]
+on_failure = ["block_side_effects", "preserve_last_confirmed", "notify_user"]
+recovery = ["verify_integrity", "reconcile_external", "revalidate_authority"]

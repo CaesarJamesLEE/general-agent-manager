@@ -1,0 +1,9 @@
+schema_version = 1
+id = "bootstrap"
+mode = "manual"
+steps = [
+  { id = "audit", role = "project-manager", needs = [], outcome = "Confirm root, scope, Git state, tools, and user changes." },
+  { id = "specify", role = "tester", needs = ["audit"], outcome = "Record all required criteria and initial statuses." },
+  { id = "check", role = "tester", needs = ["specify"], outcome = "Run the offline validator and its rejection tests." },
+  { id = "review", role = "reviewer", needs = ["check"], outcome = "Inspect public content, report blockers, and stop before implementation." },
+]

@@ -1,0 +1,30 @@
+schema_version = 1
+# Future schedule parameters only. No endpoint or account is configured here.
+enabled = false
+interval_minutes = 30
+user_configurable = true
+scheduler = "deterministic"
+source = "tibo_official_x"
+sources = ["official_posts", "official_replies"]
+access = "scoped_read_only_broker"
+bypass_access_controls = false
+cache_by = "source_id"
+third_party = "discovery_only"
+verify = [
+  "original", "author", "thread", "published_at", "reset_time_or_range",
+  "product", "plan", "freshness",
+]
+exclude = ["joke", "prediction", "stale", "past_reset", "individual_reward", "inapplicable_plan"]
+manager = "ambiguity_only"
+unchanged = "silent"
+states = ["Unverified", "Announced", "Scheduled", "Confirmed Account Reset", "Changed/Canceled", "Expired"]
+persist = [
+  "source_id", "original_zone", "taiwan_time", "precision", "scope",
+  "status", "policy_version", "evidence_ref", "source_revision",
+]
+display_zone = "Asia/Taipei"
+missing_time = "preserve_known_precision"
+on_revision = ["deduplicate", "notify_verified_new", "notify_change", "notify_cancellation"]
+credit_requires = "verified_account_observation"
+source_grants_authority = false
+display = ["last_success", "coverage_gaps", "announcement", "account_confirmation", "eligibility", "mode", "reason"]

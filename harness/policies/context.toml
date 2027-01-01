@@ -1,0 +1,14 @@
+schema_version = 1
+required = ["revision", "role", "task", "permissions", "acceptance", "dependencies", "budget"]
+selection = ["scope", "search", "deduplicate", "reference_large_artifacts"]
+compact_only_if_needed = true
+preserve = ["required", "source_revision", "failure_causes", "evidence"]
+on_overflow = "split_or_escalate"
+rebuild = "minimal_per_task"
+
+[registry]
+identity = ["provider", "model", "version"]
+facts = ["official_min", "official_max", "default", "max_output", "occupancy", "source", "verified_at"]
+settings = ["context_budget", "output_limit", "thinking_level"]
+missing = "Unknown"
+limits = "verified_bounds_only"

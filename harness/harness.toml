@@ -1,0 +1,39 @@
+schema_version = 1
+project = "GAM"
+release_scope = "v0.0"
+spec_revision = "2027-01-02.1"
+baseline_revision = "2027-01-01.4"
+default_locale = "en-US"
+
+[paths]
+requirements = "specs/requirements.md"
+acceptance = "specs/acceptance.csv"
+supplement = "specs/acceptance-fd.csv"
+roles = "roles"
+policies = "policies"
+workflows = "workflows"
+gates = "gates/index.toml"
+
+# Detect unintended edits to the frozen baseline during review.
+[integrity]
+acceptance_sha256 = "cfb2ce976aeb5717ff8bbb588c40321655089e904071fe90139976265fbd37e6"
+supplement_sha256 = "768239958df64cdc46a8f378f8c9be2633ed3518421b498af4db4a4bf981b99a"
+gates_sha256 = "fff66b2274e5bb3d561721d47fe370f7126014b0766c7b06150440cd78765961"
+
+[execution]
+implementation_authorized = false
+external_project_pilot_authorized = false
+baseline_required = true
+independent_tester = true
+worktree_isolation = true
+scope_enforcement = true
+deterministic_first = true
+
+[release]
+default_branch = "stable"
+all_releases_branch = "main"
+feature_branch = "dev"
+integration_branch = "test"
+attempt_namespace = "agents"
+ci_plugin = "github-actions"
+require_all_hard_gates = true

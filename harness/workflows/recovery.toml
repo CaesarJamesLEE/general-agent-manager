@@ -1,0 +1,9 @@
+schema_version = 1
+id = "recovery"
+mode = "planned"
+steps = [
+  { id = "freeze", role = "project-manager", needs = [], outcome = "Confirm promotion is blocked and the last trusted state is preserved. Core independently enforces any security lock." },
+  { id = "preserve", role = "coder", needs = ["freeze"], outcome = "Save the patch, new data, user edits, and failure evidence privately." },
+  { id = "restore", role = "coder", needs = ["preserve"], outcome = "Restore the isolated candidate without modifying trusted state, user files or security history." },
+  { id = "verify", role = "tester", needs = ["restore"], outcome = "Verify integrity, compatibility, external receipts, deadlines, locks, revocations, user files and regression results before fresh admission." },
+]

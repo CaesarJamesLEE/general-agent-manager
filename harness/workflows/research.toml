@@ -1,0 +1,8 @@
+schema_version = 1
+id = "research"
+mode = "planned"
+steps = [
+  { id = "question", role = "project-manager", needs = [], outcome = "Identify an unresolved requirement and a measurable decision rule." },
+  { id = "compare", role = "researcher", needs = ["question"], outcome = "Record sources, pinned versions, licenses, limitations, and alternatives." },
+  { id = "assess", role = "reviewer", needs = ["compare"], outcome = "Compare evidence and risks and record an adoption or rejection decision." },
+]

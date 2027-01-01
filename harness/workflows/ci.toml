@@ -1,0 +1,9 @@
+schema_version = 1
+id = "ci"
+mode = "planned"
+steps = [
+  { id = "preflight", role = "coder", needs = [], outcome = "Check the baseline, patch, formatting, and local tests." },
+  { id = "candidate", role = "project-manager", needs = ["preflight"], outcome = "Bind the PR and current integration target to an immutable candidate." },
+  { id = "suites", role = "tester", needs = ["candidate"], outcome = "Collect formal suites, build results, and artifact hashes from CI." },
+  { id = "decision", role = "reviewer", needs = ["suites"], outcome = "Verify candidate and acceptance revision, then admit to the queue or block." },
+]

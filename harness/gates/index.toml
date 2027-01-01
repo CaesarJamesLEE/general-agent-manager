@@ -1,0 +1,72 @@
+schema_version = 1
+spec_revision = "2027-01-01.4"
+
+[[gates]]
+id = "H00-01"
+requirement = "Verify the designated repository and initial changes, protect user work, and leave other projects untouched."
+method = "review"
+references = ["baseline/report.md", "policies/scope.toml"]
+status = "not_run"
+
+[[gates]]
+id = "H00-02"
+requirement = "Provide a concise contributor entry point and a navigable harness index."
+method = "review"
+references = ["../AGENTS.md", "index.md"]
+status = "not_run"
+
+[[gates]]
+id = "H00-03"
+requirement = "Preserve V00-01 through V00-47 with all criteria mandatory and initially untested."
+method = "review"
+references = ["specs/requirements.md", "specs/acceptance.csv"]
+status = "not_run"
+
+[[gates]]
+id = "H00-04"
+requirement = "Parse TOML and CSV, check schemas, unique IDs, references, revisions, and acyclic task graphs."
+method = "static"
+references = ["scripts/validate.py", "scripts/test_validate.py"]
+status = "not_run"
+
+[[gates]]
+id = "H00-05"
+requirement = "Separate roles by scope; define Dot local CLI and qualified backup; limit assistant contact to explicit requirement changes."
+method = "review"
+references = ["roles/assistant.md", "roles/general-manager.md", "policies/permissions.toml", "policies/scope.toml", "specs/decisions/0002-dot-manager.md", "specs/quality-security.md"]
+status = "not_run"
+
+[[gates]]
+id = "H00-06"
+requirement = "Specify event normalization and replay, quota and cost limits, profiles, reserves, and five-hour and overlapping windows."
+method = "review"
+references = ["contracts/telemetry.md", "policies/budgets.toml", "fixtures/README.md"]
+status = "not_run"
+
+[[gates]]
+id = "H00-07"
+requirement = "Define P0 independent tests, security verification, worktree isolation, pull requests, CI, promotion and rollback."
+method = "review"
+references = ["policies/git.toml", "workflows/release.toml", "contracts/plugin.md", "playbooks/restore.md", "policies/testing.toml", "specs/quality-security.md"]
+status = "not_run"
+
+[[gates]]
+id = "H00-08"
+requirement = "Review dependencies, research, and skill provenance, prefer existing tools, and prevent unapproved installs."
+method = "review"
+references = ["policies/dependencies.toml", "playbooks/reuse-first-research.md", "skills/registry.toml"]
+status = "not_run"
+
+[[gates]]
+id = "H00-09"
+requirement = "Distinguish runnable checks, synthetic fixtures, future work, and evidence locations."
+method = "review"
+references = ["scripts/README.md", "fixtures/README.md", "evidence/README.md", "specs/roadmap.md"]
+status = "not_run"
+
+[[gates]]
+id = "H00-10"
+requirement = "Confirm no product implementation, agent launch, remote CI run, release, or external project pilot during bootstrap."
+method = "review"
+references = ["harness.toml", "baseline/report.md", "workflows/bootstrap.toml"]
+status = "not_run"
