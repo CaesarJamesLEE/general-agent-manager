@@ -230,11 +230,62 @@ class OfflineRevocation:
     evidence_digest: str
 
 
+@dataclass(frozen=True)
+class OfflineQuotaPolicy:
+    policy_id: str
+    pool_id: str
+    provider_id: str
+    model_id: str
+    policy_revision: str
+    mode: str
+    timezone: str
+    required_limits: tuple[str, ...]
+    allow_extra_paid_api: bool
+    source_id: str
+
+
+@dataclass(frozen=True)
+class OfflineQuotaObservation:
+    observation_id: str
+    window_id: str
+    limit_id: str
+    pool_id: str
+    provider_id: str
+    model_id: str
+    kind: str
+    unit: str
+    source_id: str
+    quality: str
+    cap: int | None
+    spent: int | None
+    worker_spent: int | None
+    boot_id: str
+    observed_utc_ns: int
+    observed_boottime_ns: int
+    expires_utc_ns: int
+    expires_boottime_ns: int
+    start_utc_ns: int
+    end_utc_ns: int
+    reset_epoch: str
+    basis_window_id: str | None
+
+
+@dataclass(frozen=True)
+class OfflineQuotaRequest:
+    request_id: str
+    policy_id: str
+    intent: DispatchIntent
+    provider_id: str
+    model_id: str
+    requires_extra_paid_api: bool
+
+
 APP_ID = int.from_bytes(b"GAML", "big")
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 MAX_INT = (1 << 63) - 1
 MAX_STATE = 64 * 1024 * 1024
 MAX_ROWS = 4096
+DAY_NS = 86400 * 10**9
 CHECKPOINT_SCHEMA = "CREATE TABLE checkpoint_metadata (singleton INTEGER PRIMARY KEY CHECK(singleton=1), document TEXT NOT NULL)"
 CHECKPOINT_TIMEOUT = 5.0
 OUTCOMES = {"unknown", "confirmed-succeeded", "confirmed-failed", "confirmed-not-started"}
@@ -283,6 +334,9 @@ SCHEMA = (
     "CREATE TABLE consent_audit (event_id TEXT PRIMARY KEY, decision_id TEXT UNIQUE NOT NULL REFERENCES decisions(decision_id), event TEXT NOT NULL)",
     "CREATE TABLE consent_outbox (outbox_id TEXT PRIMARY KEY, decision_id TEXT UNIQUE NOT NULL REFERENCES decisions(decision_id), event TEXT NOT NULL)",
     f"CREATE TABLE revocations (command_id TEXT PRIMARY KEY REFERENCES revocation_fixtures(command_id), decision_id TEXT UNIQUE NOT NULL REFERENCES decisions(decision_id), document TEXT NOT NULL, digest TEXT NOT NULL, {_uint_column('generation')}, boot_id TEXT NOT NULL, {_uint_column('utc_ns')}, {_uint_column('boottime_ns')}, {_bool_column('trusted')}, audit_id TEXT UNIQUE NOT NULL REFERENCES consent_audit(event_id), outbox_id TEXT UNIQUE NOT NULL REFERENCES consent_outbox(outbox_id))",
+    "CREATE TABLE quota_policies (policy_id TEXT PRIMARY KEY, pool_id TEXT UNIQUE NOT NULL, document TEXT NOT NULL, digest TEXT NOT NULL)",
+    "CREATE TABLE quota_observations (observation_id TEXT PRIMARY KEY, window_id TEXT UNIQUE NOT NULL, document TEXT NOT NULL, digest TEXT NOT NULL)",
+    "CREATE TABLE quota_requests (request_id TEXT PRIMARY KEY, document TEXT NOT NULL, digest TEXT NOT NULL)",
 )
 
 
@@ -539,6 +593,137 @@ def _revocation_response(row, status):
             "dispatch_allowed": False}
 
 
+def _quota_policy(value):
+    _require(type(value) is OfflineQuotaPolicy)
+    for field in ("policy_id", "pool_id", "provider_id", "model_id", "source_id"):
+        _id(getattr(value, field))
+    _ascii(value.policy_revision)
+    _require(type(value.mode) is str and value.mode == "limited" and type(value.timezone) is str and value.timezone == "UTC")
+    _boolean(value.allow_extra_paid_api)
+    _require(not value.allow_extra_paid_api)
+    _tuple(value.required_limits, str, nonempty=True)
+    for field in value.required_limits:
+        _id(field)
+    _require(len(set(value.required_limits)) == len(value.required_limits))
+
+
+def _quota_observation(value):
+    _require(type(value) is OfflineQuotaObservation)
+    for field in ("observation_id", "window_id", "limit_id", "pool_id", "provider_id", "model_id", "source_id", "boot_id", "reset_epoch"):
+        _id(getattr(value, field))
+    _require(type(value.kind) is str and value.kind in {"daily", "weekly", "five-hour", "provider-specific", "money"})
+    _require(type(value.unit) is str and value.unit in {"tokens", "count", "microdollars"})
+    _require(value.kind != "money" or value.unit == "microdollars")
+    _require(type(value.quality) is str and value.quality in {"measured", "estimated", "unknown"})
+    for field in ("cap", "spent", "worker_spent"):
+        amount = getattr(value, field)
+        if amount is not None:
+            _integer(amount)
+    _require(value.spent is None or value.worker_spent is None or value.worker_spent <= value.spent)
+    for field in ("observed_utc_ns", "observed_boottime_ns", "expires_utc_ns", "expires_boottime_ns", "start_utc_ns", "end_utc_ns"):
+        _integer(getattr(value, field))
+    _require(value.start_utc_ns < value.end_utc_ns and value.observed_utc_ns <= value.expires_utc_ns
+             and value.observed_boottime_ns <= value.expires_boottime_ns)
+    if value.kind == "daily":
+        _id(value.basis_window_id)
+        _require(value.start_utc_ns + DAY_NS <= MAX_INT)
+    else:
+        _require(value.basis_window_id is None)
+
+
+def _quota_request(value):
+    _require(type(value) is OfflineQuotaRequest)
+    for field in ("request_id", "policy_id", "provider_id", "model_id"):
+        _id(getattr(value, field))
+    _intent(value.intent)
+    _boolean(value.requires_extra_paid_api)
+
+
+QUOTA_FIXTURES = (("quota_policies", "policy_id", "pool_id", OfflineQuotaPolicy, _quota_policy),
+                  ("quota_observations", "observation_id", "window_id", OfflineQuotaObservation, _quota_observation),
+                  ("quota_requests", "request_id", None, OfflineQuotaRequest, _quota_request))
+
+
+def _decode_quota(document, cls, validate):
+    _require(type(document) is str and len(document) <= MAX_STATE)
+    d = json.loads(document)
+    _require(type(d) is dict)
+    if cls is OfflineQuotaPolicy:
+        _require(type(d.get("required_limits")) is list)
+        d["required_limits"] = tuple(d["required_limits"])
+    elif cls is OfflineQuotaRequest:
+        d["intent"] = _decode_intent(_json(d["intent"]))
+    value = cls(**d)
+    validate(value)
+    _require(_json(asdict(value)) == document)
+    return value
+
+
+def _quota_freshness(observation, clock):
+    if observation.quality == "unknown" or None in (observation.cap, observation.spent, observation.worker_spent):
+        return "unknown"
+    if (observation.quality != "measured" or clock is None or not clock["trusted"] or observation.boot_id != clock["boot_id"]
+            or not observation.observed_utc_ns <= clock["utc_ns"] < observation.expires_utc_ns
+            or not observation.observed_boottime_ns <= clock["boottime_ns"] < observation.expires_boottime_ns):
+        return "stale"
+    return "fresh"
+
+
+def _quota_window_matches(observation, window, policy):
+    return (window is not None and observation.quality == "measured"
+            and None not in (observation.cap, observation.spent, observation.worker_spent)
+            and observation.start_utc_ns <= observation.observed_utc_ns < observation.end_utc_ns
+            and (observation.pool_id, observation.provider_id, observation.model_id, observation.source_id)
+            == (policy.pool_id, policy.provider_id, policy.model_id, policy.source_id)
+            and (observation.window_id, observation.pool_id, observation.unit, observation.cap,
+                 observation.spent, observation.worker_spent, observation.start_utc_ns, observation.end_utc_ns)
+            == tuple(window[field] for field in ("window_id", "pool_id", "unit", "cap", "spent", "worker_spent", "start_utc_ns", "end_utc_ns")))
+
+
+def _quota_periods_consistent(observations):
+    groups = {}
+    for obs in observations:
+        groups.setdefault(obs.limit_id, []).append(obs)
+    for group in groups.values():
+        first = group[0]
+        key = (first.provider_id, first.model_id, first.kind, first.unit, first.source_id)
+        if any((o.provider_id, o.model_id, o.kind, o.unit, o.source_id) != key for o in group):
+            return False
+        if len({o.reset_epoch for o in group}) != len(group):
+            return False
+        periods = sorted(group, key=lambda o: o.start_utc_ns)
+        if any(a.end_utc_ns > b.start_utc_ns for a, b in zip(periods, periods[1:])):
+            return False
+    return True
+
+
+def _quota_daily_matches(obs, by_window, windows, policy, clock):
+    basis = by_window.get(obs.basis_window_id)
+    return (basis is not None and basis.window_id != obs.window_id and basis.kind == "weekly"
+            and basis.limit_id in policy.required_limits and basis.unit == obs.unit
+            and _quota_window_matches(basis, windows.get(basis.window_id), policy)
+            and basis.boot_id == obs.boot_id == clock["boot_id"]
+            and basis.start_utc_ns <= obs.start_utc_ns < basis.end_utc_ns
+            and obs.start_utc_ns % DAY_NS == 0 and obs.end_utc_ns == obs.start_utc_ns + DAY_NS
+            and obs.start_utc_ns <= obs.observed_utc_ns < obs.end_utc_ns
+            and basis.observed_utc_ns <= obs.start_utc_ns < basis.expires_utc_ns
+            and basis.observed_boottime_ns <= obs.observed_boottime_ns < basis.expires_boottime_ns
+            and obs.cap == basis.cap // 7)
+
+
+def _validate_quota(rows):
+    total_bounds = 0
+    for table, key, secondary, cls, validate in QUOTA_FIXTURES:
+        for row in rows[table]:
+            value = _decode_quota(row["document"], cls, validate)
+            _require(getattr(value, key) == row[key] and _digest(row["document"]) == row["digest"])
+            if secondary is not None:
+                _require(getattr(value, secondary) == row[secondary])
+            if cls is OfflineQuotaRequest:
+                total_bounds += len(value.intent.bounds)
+                _require(total_bounds <= MAX_ROWS)
+
+
 def _rows(con, table, order):
     return [dict(row) for row in con.execute(f"SELECT * FROM {table} ORDER BY {order}")]
 
@@ -760,7 +945,8 @@ def _validate_state(con):
     tables = ("clock", "security", "windows", "admissions", "tasks", "attempts", "runs",
               "operations", "reservations", "audit", "outbox", "receipt_fixtures", "claims", "inbox", "cursors", "acks",
               "settlement_fixtures", "settlements", "pool_blocks", "principals", "decisions", "capabilities",
-              "revocation_fixtures", "revocations", "consent_audit", "consent_outbox")
+              "revocation_fixtures", "revocations", "consent_audit", "consent_outbox", "quota_policies",
+              "quota_observations", "quota_requests")
     rows = {}
     for table in tables:
         _require(con.execute(f"SELECT count(*) FROM {table}").fetchone()[0] <= MAX_ROWS)
@@ -776,6 +962,7 @@ def _validate_state(con):
     for flag in (clock["trusted"], security["locked"]):
         _require(type(flag) is int and flag in (0, 1))
     _validate_consent(rows, clock)
+    _validate_quota(rows)
     windows = {}
     for row in rows["windows"]:
         w = WindowLimit(**row)
@@ -1362,7 +1549,10 @@ class Ledger:
                               principals: tuple[OfflinePrincipal, ...] = (),
                               decisions: tuple[OfflineConsentDecision, ...] = (),
                               capabilities: tuple[OfflineCapability, ...] = (),
-                              revocations: tuple[OfflineRevocation, ...] = ()) -> None:
+                              revocations: tuple[OfflineRevocation, ...] = (),
+                              quota_policies: tuple[OfflineQuotaPolicy, ...] = (),
+                              quota_observations: tuple[OfflineQuotaObservation, ...] = (),
+                              quota_requests: tuple[OfflineQuotaRequest, ...] = ()) -> None:
         _clock(clock)
         _integer(security_epoch)
         _boolean(locked)
@@ -1371,6 +1561,20 @@ class Ledger:
         _tuple(receipts, OfflineReceipt)
         _tuple(settlements, OfflineSettlement)
         consent_records = tuple(zip(CONSENT_FIXTURES, (principals, decisions, capabilities, revocations)))
+        quota_records = tuple(zip(QUOTA_FIXTURES, (quota_policies, quota_observations, quota_requests)))
+        quota_bounds = 0
+        for (_, key, secondary, cls, validate), records in quota_records:
+            _tuple(records, cls)
+            for record in records:
+                if cls is OfflineQuotaRequest:
+                    _require(type(record.intent) is DispatchIntent)
+                    _tuple(record.intent.bounds, ReservationBound, nonempty=True)
+                    quota_bounds += len(record.intent.bounds)
+                    _require(quota_bounds <= MAX_ROWS)
+                validate(record)
+            _require(len({getattr(r, key) for r in records}) == len(records))
+            if secondary is not None:
+                _require(len({getattr(r, secondary) for r in records}) == len(records))
         consent_bounds = 0
         for (_, key, cls, validate), records in consent_records:
             _tuple(records, cls)
@@ -1430,6 +1634,79 @@ class Ledger:
                         con.execute("INSERT INTO decisions VALUES (?,?,?,?,0,NULL)", (*initial, record.generation))
                     else:
                         con.execute(f"INSERT INTO {table} VALUES (?,?,?)", initial)
+            for (table, key, secondary, _, _), records in quota_records:
+                for record in records:
+                    doc = _json(asdict(record))
+                    values = (getattr(record, key), doc, _digest(doc))
+                    if secondary is None:
+                        con.execute(f"INSERT INTO {table} VALUES (?,?,?)", values)
+                    else:
+                        con.execute(f"INSERT INTO {table} VALUES (?,?,?,?)", (values[0], getattr(record, secondary), *values[1:]))
+
+    def evaluate_offline_quota(self, request: OfflineQuotaRequest) -> dict:
+        _quota_request(request)
+        result = {"status": "denied", "request_id": request.request_id, "warning_window_ids": [], "dispatch_allowed": False}
+        doc = _json(asdict(request))
+        with self._transaction(write=False) as con:
+            seeded = con.execute("SELECT document,digest FROM quota_requests WHERE request_id=?", (request.request_id,)).fetchone()
+            if seeded is None or tuple(seeded) != (doc, _digest(doc)):
+                return result
+            policy_row = con.execute("SELECT document FROM quota_policies WHERE policy_id=?", (request.policy_id,)).fetchone()
+            if policy_row is None:
+                return result
+            policy = _decode_quota(policy_row[0], OfflineQuotaPolicy, _quota_policy)
+            i = request.intent
+            if ((policy.pool_id, policy.provider_id, policy.model_id, policy.policy_revision) !=
+                    (i.pool_id, request.provider_id, request.model_id, i.policy_revision)
+                    or request.requires_extra_paid_api or i.role == "assistant"
+                    or con.execute("SELECT 1 FROM pool_blocks WHERE pool_id=?", (i.pool_id,)).fetchone() is not None):
+                return result
+            clock = con.execute("SELECT * FROM clock").fetchone()
+            security = con.execute("SELECT * FROM security").fetchone()
+            if clock is None or security is None or not clock["trusted"] or security["locked"] or security["epoch"] != i.security_epoch:
+                return result
+            now = clock["utc_ns"]
+            windows = {r["window_id"]: r for r in _rows(con, "windows", "window_id") if r["pool_id"] == i.pool_id}
+            active = {key for key, w in windows.items() if w["start_utc_ns"] <= now < w["end_utc_ns"]}
+            if active != {b.window_id for b in i.bounds}:
+                return result
+            observations = []
+            for row in con.execute("SELECT document FROM quota_observations"):
+                obs = _decode_quota(row[0], OfflineQuotaObservation, _quota_observation)
+                if obs.pool_id == i.pool_id:
+                    observations.append(obs)
+            if not _quota_periods_consistent(observations):
+                return result
+            by_window = {o.window_id: o for o in observations}
+            active_obs = [o for o in observations if o.start_utc_ns <= now < o.end_utc_ns]
+            if ({o.window_id for o in active_obs} != active or len(active_obs) != len(policy.required_limits)
+                    or {o.limit_id for o in active_obs} != set(policy.required_limits)
+                    or not {"daily", "weekly"} <= {o.kind for o in active_obs}):
+                return result
+            for obs in active_obs:
+                window = windows[obs.window_id]
+                if (not _quota_window_matches(obs, window, policy) or _quota_freshness(obs, clock) != "fresh"
+                        or window["manager_reserve"] != (window["cap"] + 3) // 4):
+                    return result
+                if obs.kind == "daily" and not _quota_daily_matches(obs, by_window, windows, policy, clock):
+                    return result
+            accounting = _accounting(_rows(con, "windows", "window_id"), _rows(con, "reservations", "reservation_id"),
+                                     _rows(con, "settlements", "ordinal"))
+            warnings = []
+            worker = i.role not in MANAGERS
+            for bound in i.bounds:
+                window = windows[bound.window_id]
+                totals = accounting[bound.window_id]
+                cap = window["cap"]
+                worker_cap = cap - window["manager_reserve"]
+                projected = totals["spent"] + totals["reserved_total"] + bound.amount
+                projected_worker = totals["worker_spent"] + totals["reserved_worker"] + bound.amount
+                if projected > cap or (worker and projected_worker > worker_cap):
+                    return result
+                if ((cap > 0 and 5 * projected >= 4 * cap)
+                        or (worker and worker_cap > 0 and 5 * projected_worker >= 4 * worker_cap)):
+                    warnings.append(bound.window_id)
+            return {**result, "status": "eligible", "warning_window_ids": sorted(warnings)}
 
     def evaluate_offline_consent(self, request: OfflineConsentRequest) -> dict:
         _consent_request(request)
@@ -1728,6 +2005,15 @@ class Ledger:
                 result[table] = _rows(con, table, order)
             result["receipt_fixtures"] = [dict(r) for r in con.execute("SELECT event_id,digest FROM receipt_fixtures ORDER BY event_id")]
             result["settlement_fixtures"] = [dict(r) for r in con.execute("SELECT settlement_id,digest FROM settlement_fixtures ORDER BY settlement_id")]
+            result["quota_requests"] = [dict(r) for r in con.execute("SELECT request_id,digest FROM quota_requests ORDER BY request_id")]
+            for table, key in (("quota_policies", "policy_id"), ("quota_observations", "observation_id")):
+                result[table] = _rows(con, table, key)
+                for row in result[table]:
+                    document = row.pop("document")
+                    row.update(json.loads(document))
+                    if table == "quota_observations":
+                        row["freshness"] = _quota_freshness(_decode_quota(document, OfflineQuotaObservation, _quota_observation),
+                                                          con.execute("SELECT * FROM clock").fetchone())
             for table, key, _, _ in CONSENT_FIXTURES:
                 if table == "revocation_fixtures":
                     result[table] = [dict(r) for r in con.execute("SELECT command_id,digest FROM revocation_fixtures ORDER BY command_id")]
