@@ -378,7 +378,7 @@ class OfflineWatchEvent:
 
 
 APP_ID = int.from_bytes(b"GAML", "big")
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 MAX_INT = (1 << 63) - 1
 MAX_STATE = 64 * 1024 * 1024
 MAX_ROWS = 4096
@@ -1930,6 +1930,19 @@ def _validate_watchdogs(rows, clock):
         last = registered
         history = sorted(histories.pop(rid, []), key=lambda r: r["ordinal"])
         stop = stops.pop(rid, None)
+        cap = next(r for r in rows["capabilities"] if r["capability_id"] == link["request"].consent_request.capability_id)
+        decision_id = _decode_consent(cap["document"], OfflineCapability, _capability).decision_id
+        revoked = next((r for r in rows["revocations"] if r["decision_id"] == decision_id), None)
+        if revoked is not None:
+            _require(stop is not None)
+            trigger = _check_watch_clock(json.loads(stop["event"])["trigger_clock"])
+            if _watch_time_at_least(revoked, registered):
+                # Includes equal-clock ambiguity, irrespective of a later
+                # global clock latch at the same retained high-water pair.
+                _require(_watch_time_at_least(revoked, trigger))
+            else:
+                _require(_watch_time_at_least(registered, revoked) and stop["at_registration"] == 1
+                         and trigger == registered and not history)
         if _watch_due(replay, config, registered, _watch_historical_consent(link, rows, registered)) is not None:
             _require(stop is not None and stop["at_registration"] == 1
                      and marker["registration_stop_id"] == stop["stop_id"] and not history)
@@ -3040,8 +3053,6 @@ class Ledger:
             _require(decision.grantor_id == revocation.grantor_id)
             clock = con.execute("SELECT * FROM clock").fetchone()
             _require(clock is not None)
-            for table in ("revocations", "consent_audit", "consent_outbox"):
-                _require(con.execute(f"SELECT count(*) FROM {table}").fetchone()[0] < MAX_ROWS)
             # Saturating terminal generation: even MAX_INT can be narrowed,
             # never wrapped or made eligible. This is not execution fencing.
             row = {"command_id": revocation.command_id, "decision_id": revocation.decision_id,
@@ -3049,12 +3060,50 @@ class Ledger:
                    "boot_id": clock["boot_id"], "utc_ns": clock["utc_ns"], "boottime_ns": clock["boottime_ns"],
                    "trusted": clock["trusted"], "audit_id": uuid4().hex, "outbox_id": uuid4().hex}
             event = _json(_revocation_event(revocation, decision, row))
+            before = _rows(con, "watch_runs", "run_id")
+            prior_stops = _rows(con, "watch_stops", "run_id")
+            targets = []
+            for raw in before:
+                run = _decode_watch(con.execute("SELECT document FROM watch_run_fixtures WHERE run_id=?", (raw["run_id"],)).fetchone()[0], OfflineWatchRun, _watch_run)
+                config, _, link = self._watch_context(con, run)
+                _require(link is not None)
+                cap = _decode_consent(con.execute("SELECT document FROM capabilities WHERE capability_id=?",
+                                      (link["request"].consent_request.capability_id,)).fetchone()[0], OfflineCapability, _capability)
+                if cap.decision_id == revocation.decision_id and not raw["fenced"]:
+                    targets.append((run, config, _watch_marker(raw), link))
             with _mutation(con):
+                for table in ("revocations", "consent_audit", "consent_outbox"):
+                    _require(con.execute(f"SELECT count(*) FROM {table}").fetchone()[0] < MAX_ROWS)
                 _require(con.execute("INSERT INTO consent_audit VALUES (?,?,?)", (row["audit_id"], revocation.decision_id, event)).rowcount == 1)
                 _require(con.execute("INSERT INTO consent_outbox VALUES (?,?,?)", (row["outbox_id"], revocation.decision_id, event)).rowcount == 1)
                 _require(con.execute("INSERT INTO revocations VALUES (?,?,?,?,?,?,?,?,?,?,?)", tuple(row.values())).rowcount == 1)
                 _require(con.execute("UPDATE decisions SET current_generation=?,revoked=1,revocation_id=? WHERE decision_id=? AND revoked=0",
                                      (row["generation"], revocation.command_id, revocation.decision_id)).rowcount == 1)
+                plans = [self._watch_plan_stop(con, run, config, marker, link, _watch_clock(row))
+                         for run, config, marker, link in targets]
+                _require(all(plan is not None for plan in plans))
+                self._watch_preflight(con, plans)
+                for plan in plans:
+                    self._watch_apply_stop(con, plan)
+                # Re-derive coverage independently of the selected targets,
+                # from every registered fixture's exact broker capability.
+                after = {r["run_id"]: r for r in _rows(con, "watch_runs", "run_id")}
+                stops = {r["run_id"]: r for r in _rows(con, "watch_stops", "run_id")}
+                _require(set(after) == {r["run_id"] for r in before})
+                existing = {r["run_id"]: r for r in prior_stops}
+                expected = set(existing)
+                for raw in before:
+                    rid = raw["run_id"]
+                    run = _decode_watch(con.execute("SELECT document FROM watch_run_fixtures WHERE run_id=?", (rid,)).fetchone()[0], OfflineWatchRun, _watch_run)
+                    request = _decode_broker(con.execute("SELECT document FROM broker_requests WHERE broker_request_id=?", (run.broker_request_id,)).fetchone()[0])
+                    cap = _decode_consent(con.execute("SELECT document FROM capabilities WHERE capability_id=?",
+                                          (request.consent_request.capability_id,)).fetchone()[0], OfflineCapability, _capability)
+                    if cap.decision_id == revocation.decision_id:
+                        expected.add(rid)
+                        _require(after[rid]["fenced"] == 1 and rid in stops and after[rid]["stop_id"] == stops[rid]["stop_id"])
+                    if raw["fenced"] or cap.decision_id != revocation.decision_id:
+                        _require(after[rid] == raw and stops.get(rid) == existing.get(rid))
+                _require(set(stops) == expected)
                 return _revocation_response(row, "revoked")
 
     def _observe_offline_clock(self, sample: ClockSample) -> None:

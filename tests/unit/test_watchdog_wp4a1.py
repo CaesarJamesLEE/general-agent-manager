@@ -148,13 +148,14 @@ class WatchdogTest(unittest.TestCase):
         self.seed(wrong, right)
         self.claim()
         self.ledger.register_offline_watch_run(self.run)
-        self.ledger.revoke_offline(self.group[3])
         self.ledger._observe_offline_clock(ClockSample("boot", NOW - 1, CLOCK.boottime_ns + 1))
         raw = self.db.read_bytes()
         self.assertIsNone(self.ledger.record_offline_watch_event(wrong)["stop_id"])
         self.assertEqual(raw, self.db.read_bytes())
+        self.ledger.revoke_offline(self.group[3])
+        stop = self.ledger.snapshot()["watch_stops"][0]
         result = self.ledger.record_offline_watch_event(right)
-        self.assertIsNotNone(result["stop_id"])
+        self.assertEqual(result["stop_id"], stop["stop_id"])
         self.assertEqual(self.ledger.snapshot()["watch_stops"][0]["reason"], "clock-untrusted")
         self.assertFalse(self.ledger.snapshot()["watch_stops"][0]["trigger_clock"]["trusted"])
 
@@ -268,9 +269,13 @@ class WatchdogTest(unittest.TestCase):
         self.claim()
         self.ledger.register_offline_watch_run(self.run)
         self.ledger.revoke_offline(self.group[3])
-        self.assertEqual(Ledger(self.workspace, self.db).snapshot()["watch_stops"], [])
-        self.ledger.tick_offline_watchdog()
-        self.assertEqual(self.ledger.snapshot()["watch_stops"][0]["reason"], "consent-denied")
+        stops = Ledger(self.workspace, self.db).snapshot()["watch_stops"]
+        self.assertEqual(len(stops), 1)
+        self.assertEqual(stops[0]["reason"], "consent-denied")
+        raw = self.db.read_bytes()
+        self.assertEqual(self.ledger.tick_offline_watchdog()["stop_ids"], [stops[0]["stop_id"]])
+        self.assertEqual(self.ledger.snapshot()["watch_stops"], stops)
+        self.assertEqual(self.db.read_bytes(), raw)
 
     def test_registration_equality_and_ordinary_stop_evidence(self):
         event = self.event("late")
