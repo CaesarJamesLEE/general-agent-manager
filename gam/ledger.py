@@ -6,6 +6,7 @@ filesystem substitution and OS-level isolation require later independent gates.
 
 from contextlib import contextmanager, closing
 from dataclasses import asdict, dataclass
+import errno
 import hashlib
 import json
 import os
@@ -13,11 +14,21 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import threading
 import time
 from uuid import uuid4
 
 from . import REVISION
 from .paths import absent, checked, regular
+
+try:
+    import fcntl
+except ImportError:  # The guarded live ledger is POSIX-only for now.
+    fcntl = None
+
+
+_LIVE_MUTEX = threading.Lock()
+_LIVE_TIMEOUT = 5.0
 
 
 class LedgerRejected(Exception):
@@ -288,7 +299,7 @@ class OfflineBrokerRequest:
 
 
 APP_ID = int.from_bytes(b"GAML", "big")
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 MAX_INT = (1 << 63) - 1
 MAX_STATE = 64 * 1024 * 1024
 MAX_ROWS = 4096
@@ -349,6 +360,9 @@ SCHEMA = (
     "CREATE TABLE broker_outbox (outbox_id TEXT PRIMARY KEY, broker_request_id TEXT UNIQUE NOT NULL REFERENCES broker_requests(broker_request_id), event TEXT NOT NULL, delivery_status TEXT NOT NULL CHECK(delivery_status='pending'))",
     "CREATE TABLE broker_decisions (broker_request_id TEXT PRIMARY KEY REFERENCES broker_requests(broker_request_id), request_digest TEXT NOT NULL, response TEXT NOT NULL, evidence TEXT NOT NULL, prepared_operation_id TEXT UNIQUE REFERENCES operations(operation_id), admission_id TEXT UNIQUE REFERENCES admissions(admission_id), broker_audit_id TEXT UNIQUE NOT NULL REFERENCES broker_audit(event_id), broker_outbox_id TEXT UNIQUE NOT NULL REFERENCES broker_outbox(outbox_id))",
     "CREATE TABLE broker_capability_uses (capability_id TEXT PRIMARY KEY REFERENCES capabilities(capability_id), broker_request_id TEXT UNIQUE NOT NULL REFERENCES broker_decisions(broker_request_id), operation_id TEXT UNIQUE NOT NULL REFERENCES operations(operation_id))",
+    "CREATE TABLE broker_claim_audit (event_id TEXT PRIMARY KEY, broker_request_id TEXT UNIQUE NOT NULL REFERENCES broker_decisions(broker_request_id), event TEXT NOT NULL)",
+    "CREATE TABLE broker_claim_outbox (outbox_id TEXT PRIMARY KEY, broker_request_id TEXT UNIQUE NOT NULL REFERENCES broker_decisions(broker_request_id), event TEXT NOT NULL, delivery_status TEXT NOT NULL CHECK(delivery_status='pending'))",
+    "CREATE TABLE broker_claim_decisions (broker_request_id TEXT PRIMARY KEY REFERENCES broker_decisions(broker_request_id), operation_id TEXT UNIQUE NOT NULL REFERENCES operations(operation_id), claim_id TEXT UNIQUE NOT NULL, request_digest TEXT NOT NULL, response TEXT NOT NULL, evidence TEXT NOT NULL, wp1_claim_id TEXT UNIQUE REFERENCES claims(claim_id), broker_audit_id TEXT UNIQUE NOT NULL REFERENCES broker_claim_audit(event_id), broker_outbox_id TEXT UNIQUE NOT NULL REFERENCES broker_claim_outbox(outbox_id))",
 )
 
 
@@ -817,6 +831,20 @@ def _broker_event(result, evidence):
             "event_type": kind, "notification_required": True, "result": result, "evidence": evidence}
 
 
+def _broker_claim_result(request, claim_id):
+    return {"status": "denied", "outcome": "denied", "broker_request_id": request.broker_request_id,
+            "operation_id": request.consent_request.intent.operation_id, "claim_id": claim_id,
+            "audit_id": None, "outbox_id": None, "broker_audit_id": None, "broker_outbox_id": None,
+            "warning_window_ids": [], "reason": None, "dispatch_allowed": False}
+
+
+def _broker_claim_event(result, evidence):
+    kind = "broker.claimed" if result["outcome"] == "claimed" else (
+        "broker.pause-required" if result["reason"] == "quota-denied" else "broker.claim-denied")
+    return {"event_id": result["broker_audit_id"], "broker_request_id": result["broker_request_id"],
+            "event_type": kind, "notification_required": True, "result": result, "evidence": evidence}
+
+
 def _rows(con, table, order):
     return [dict(row) for row in con.execute(f"SELECT * FROM {table} ORDER BY {order}")]
 
@@ -1029,7 +1057,7 @@ def _validate_consent(rows, clock):
     _require(not any((history, audits, outboxes)))
 
 
-def _validate_broker_windows(request, evidence, rows, policy, clock):
+def _validate_broker_windows(request, evidence, rows, policy, clock, *, includes_own_hold=False):
     i = request.quota_request.intent
     windows = {r["window_id"]: r for r in rows["windows"] if r["pool_id"] == i.pool_id}
     observations = [_decode_quota(r["document"], OfflineQuotaObservation, _quota_observation) for r in rows["quota_observations"]]
@@ -1045,8 +1073,11 @@ def _validate_broker_windows(request, evidence, rows, policy, clock):
     _require(type(evidence) is list and len(evidence) == len(bounds))
     warnings = []
     for record, window_id in zip(evidence, sorted(bounds)):
-        _require(type(record) is dict and set(record) == {"window_id", "observation_id", "observation_digest", "start_utc_ns", "end_utc_ns",
-                 "cap", "manager_reserve", "spent", "worker_spent", "reserved_total", "reserved_worker", "bound", "warning"})
+        keys = {"window_id", "observation_id", "observation_digest", "start_utc_ns", "end_utc_ns",
+                "cap", "manager_reserve", "spent", "worker_spent", "reserved_total", "reserved_worker", "bound", "warning"}
+        if includes_own_hold:
+            keys.add("own_held_amount")
+        _require(type(record) is dict and set(record) == keys)
         obs, w = by_window[window_id], windows[window_id]
         _require(_quota_window_matches(obs, w, policy) and _quota_freshness(obs, clock) == "fresh"
                  and w["manager_reserve"] == (w["cap"] + 3) // 4)
@@ -1060,10 +1091,15 @@ def _validate_broker_windows(request, evidence, rows, policy, clock):
         _require(all(record[k] == w[k] for k in ("start_utc_ns", "end_utc_ns", "cap", "manager_reserve")))
         _require(record["spent"] >= w["spent"] and record["worker_spent"] >= w["worker_spent"]
                  and record["worker_spent"] <= record["spent"] and record["reserved_worker"] <= record["reserved_total"])
-        total = record["spent"] + record["reserved_total"] + record["bound"]
-        worker_total = record["worker_spent"] + record["reserved_worker"] + record["bound"]
         worker_cap = w["cap"] - w["manager_reserve"]
         worker = i.role not in MANAGERS
+        if includes_own_hold:
+            _integer(record["own_held_amount"])
+            _require(record["own_held_amount"] == record["bound"] and record["reserved_total"] >= record["own_held_amount"]
+                     and (not worker or record["reserved_worker"] >= record["own_held_amount"]))
+        addition = 0 if includes_own_hold else record["bound"]
+        total = record["spent"] + record["reserved_total"] + addition
+        worker_total = record["worker_spent"] + record["reserved_worker"] + addition
         _require(total <= w["cap"] and (not worker or worker_total <= worker_cap))
         warning = (w["cap"] > 0 and 5 * total >= 4 * w["cap"]) or (worker and worker_cap > 0 and 5 * worker_total >= 4 * worker_cap)
         _require(record["warning"] == warning)
@@ -1083,7 +1119,8 @@ def _validate_broker(rows, clock, security):
         fixtures[req.broker_request_id] = (req, f)
     scope = _broker_scope(req for req, _ in fixtures.values())
     if not fixtures:
-        _require(not any(rows[t] for t in ("broker_decisions", "broker_audit", "broker_outbox", "broker_capability_uses")))
+        _require(not any(rows[t] for t in ("broker_decisions", "broker_audit", "broker_outbox", "broker_capability_uses",
+                                           "broker_claim_decisions", "broker_claim_audit", "broker_claim_outbox")))
         _require(all(r["broker_request_id"] is None for r in rows["operations"]))
         return
     operations = {r["operation_id"]: r for r in rows["operations"]}
@@ -1167,7 +1204,7 @@ def _validate_broker(rows, clock, security):
             op_id, aid = i.operation_id, f["admission_id"]
             _require(row["prepared_operation_id"] == op_id and row["admission_id"] == aid)
             op, admission = operations.get(op_id), admissions.get(aid)
-            _require(op is not None and admission is not None and op["broker_request_id"] == rid and op["status"] == "prepared"
+            _require(op is not None and admission is not None and op["broker_request_id"] == rid and op["status"] in {"prepared", "claimed"}
                      and op["admission_id"] == aid and op["intent"] == admission["intent"] == _document(i)
                      and admission["used"] == 1 and admission["revoked"] == 0 and admission["current_generation"] == i.lease_generation
                      and admission["boot_id"] == cap.boot_id and admission["expires_utc_ns"] == min(cap.expires_utc_ns, decision.expires_utc_ns)
@@ -1175,8 +1212,8 @@ def _validate_broker(rows, clock, security):
             use = uses.pop(rid, None)
             _require(use is not None and tuple(use.values()) == (c.capability_id, rid, op_id))
             reservations = sorted(r["reservation_id"] for r in rows["reservations"] if r["operation_id"] == op_id)
-            original_audit = [r for r in rows["audit"] if r["operation_id"] == op_id]
-            original_outbox = [r for r in rows["outbox"] if r["operation_id"] == op_id]
+            original_audit = [r for r in rows["audit"] if r["operation_id"] == op_id and json.loads(r["event"]).get("event_type") == "dispatch.prepared"]
+            original_outbox = [r for r in rows["outbox"] if r["operation_id"] == op_id and json.loads(r["event"]).get("event_type") == "dispatch.prepared"]
             _require(len(original_audit) == len(original_outbox) == 1)
             audit_id = original_audit[0]["event_id"]
             _require(original_audit[0]["event"] == _json(_event(i, aid, historical, audit_id)))
@@ -1198,6 +1235,89 @@ def _validate_broker(rows, clock, security):
     for op_id, op in operations.items():
         _require((op["broker_request_id"] is not None) == (op_id in linked_ops))
         _require(_broker_overlap(scope, _decode_intent(op["intent"]), op["admission_id"]) == (op_id in linked_ops))
+    _validate_broker_claims(rows, clock, security, fixtures, operations)
+
+
+def _validate_broker_claims(rows, clock, security, fixtures, operations):
+    prepared = {r["broker_request_id"]: r for r in rows["broker_decisions"]}
+    audit = {r["event_id"]: r for r in rows["broker_claim_audit"]}
+    outbox = {r["outbox_id"]: r for r in rows["broker_claim_outbox"]}
+    claims_by_id = {r["claim_id"]: r for r in rows["claims"]}
+    claims_by_op = {r["operation_id"]: r for r in rows["claims"]}
+    policies = {r["policy_id"]: r for r in rows["quota_policies"]}
+    caps = {r["capability_id"]: r for r in rows["capabilities"]}
+    decisions = {r["decision_id"]: r for r in rows["decisions"]}
+    admissions = {r["admission_id"]: r for r in rows["admissions"]}
+    successful = set()
+    for row in rows["broker_claim_decisions"]:
+        rid, claim_id = row["broker_request_id"], row["claim_id"]
+        _id(claim_id)
+        _require(rid in fixtures and rid in prepared)
+        request, fixture = fixtures[rid]
+        c1 = prepared[rid]
+        c1_result, c1_evidence = json.loads(c1["response"]), json.loads(c1["evidence"])
+        _require(c1_result["outcome"] == "prepared" and row["request_digest"] == fixture["digest"] == c1["request_digest"])
+        i = request.consent_request.intent
+        _require(row["operation_id"] == i.operation_id == c1["prepared_operation_id"])
+        op = operations.get(i.operation_id)
+        _require(op is not None and op["broker_request_id"] == rid)
+        result, e = json.loads(row["response"]), json.loads(row["evidence"])
+        baseline = _broker_claim_result(request, claim_id)
+        _require(type(result) is dict and type(e) is dict and _json(result) == row["response"] and _json(e) == row["evidence"]
+                 and set(result) == set(baseline) and result["status"] == result["outcome"] and result["status"] in {"claimed", "denied"})
+        _require(set(e) == set(c1_evidence) | {"own_reservation_ids", "includes_own_hold"})
+        _require(e["includes_own_hold"] is True and e["own_reservation_ids"] == c1_result["reservation_ids"])
+        historical, origin = e["clock"], c1_evidence["clock"]
+        _require(type(historical) is dict and set(historical) == {"boot_id", "utc_ns", "boottime_ns", "trusted"})
+        _clock(ClockSample(historical["boot_id"], historical["utc_ns"], historical["boottime_ns"]))
+        _boolean(historical["trusted"])
+        _integer(e["security_epoch"])
+        _require(historical["boot_id"] == origin["boot_id"] == clock["boot_id"]
+                 and origin["utc_ns"] <= historical["utc_ns"] <= clock["utc_ns"]
+                 and origin["boottime_ns"] <= historical["boottime_ns"] <= clock["boottime_ns"]
+                 and e["security_epoch"] == security["epoch"] == c1_evidence["security_epoch"])
+        if not historical["trusted"]:
+            _require(not clock["trusted"] and historical["utc_ns"] == clock["utc_ns"] and historical["boottime_ns"] == clock["boottime_ns"])
+        reason = result["reason"]
+        _require(_broker_identity(request) and reason != "identity-mismatch")
+        for key in ("principal_digest", "decision_digest", "capability_digest"):
+            _require(e[key] == c1_evidence[key])
+        for key in ("quota_request_digest", "policy_digest"):
+            _require(e[key] == (None if reason == "consent-denied" else c1_evidence[key]))
+        cap = _decode_consent(caps[request.consent_request.capability_id]["document"], OfflineCapability, _capability)
+        decision = decisions[cap.decision_id]
+        _integer(e["current_generation"])
+        _require(e["current_generation"] in {c1_evidence["current_generation"], decision["current_generation"]})
+        _id(row["broker_audit_id"])
+        _id(row["broker_outbox_id"])
+        baseline.update(broker_audit_id=row["broker_audit_id"], broker_outbox_id=row["broker_outbox_id"], reason=reason)
+        claim = claims_by_op.get(i.operation_id)
+        if result["outcome"] == "claimed":
+            _require(reason is None and historical["trusted"] and e["current_generation"] == c1_evidence["current_generation"] == i.lease_generation < MAX_INT
+                     and op["status"] == "claimed" and claim is not None and claim["claim_id"] == row["wp1_claim_id"] == claim_id)
+            a = admissions[op["admission_id"]]
+            _require(historical["utc_ns"] < a["expires_utc_ns"] and historical["boottime_ns"] < a["expires_boottime_ns"]
+                     and (claim["boot_id"], claim["utc_ns"], claim["boottime_ns"]) == (historical["boot_id"], historical["utc_ns"], historical["boottime_ns"]))
+            policy = _decode_quota(policies[request.quota_request.policy_id]["document"], OfflineQuotaPolicy, _quota_policy)
+            warnings = _validate_broker_windows(request, e["windows"], rows, policy, historical, includes_own_hold=True)
+            static_fields = ("window_id", "observation_id", "observation_digest", "start_utc_ns", "end_utc_ns", "cap", "manager_reserve", "bound")
+            _require([tuple(w[k] for k in static_fields) for w in e["windows"]] ==
+                     [tuple(w[k] for k in static_fields) for w in c1_evidence["windows"]])
+            # WP1 validates the entire original event chain independently.
+            # This validates the exact C2 claim ID and original claim evidence.
+            baseline.update(status="claimed", outcome="claimed", audit_id=claim["audit_id"], outbox_id=claim["outbox_id"], warning_window_ids=warnings)
+            successful.add(i.operation_id)
+        else:
+            _require(reason in {"consent-denied", "quota-denied"} and claim is None and row["wp1_claim_id"] is None
+                     and op["status"] == "prepared" and claim_id not in claims_by_id and e["windows"] == [])
+        _require(_json(result) == _json(baseline))
+        a, o = audit.pop(row["broker_audit_id"], None), outbox.pop(row["broker_outbox_id"], None)
+        event = _json(_broker_claim_event(result, e))
+        _require(a is not None and o is not None and a["broker_request_id"] == o["broker_request_id"] == rid
+                 and a["event"] == o["event"] == event and o["delivery_status"] == "pending")
+    _require(not audit and not outbox)
+    _require(successful == {op_id for op_id, op in operations.items() if op["broker_request_id"] is not None and op["status"] == "claimed"})
+    _require(successful == {op_id for op_id in claims_by_op if operations[op_id]["broker_request_id"] is not None})
 
 
 def _validate_state(con):
@@ -1211,7 +1331,7 @@ def _validate_state(con):
               "settlement_fixtures", "settlements", "pool_blocks", "principals", "decisions", "capabilities",
               "revocation_fixtures", "revocations", "consent_audit", "consent_outbox", "quota_policies",
               "quota_observations", "quota_requests", "broker_requests", "broker_decisions", "broker_audit", "broker_outbox",
-              "broker_capability_uses")
+              "broker_capability_uses", "broker_claim_decisions", "broker_claim_audit", "broker_claim_outbox")
     rows = {}
     for table in tables:
         _require(con.execute(f"SELECT count(*) FROM {table}").fetchone()[0] <= MAX_ROWS)
@@ -1563,18 +1683,10 @@ class Ledger:
         try:
             self.workspace = checked(workspace)
             self.db = checked(db_path, self.workspace)
-            self._check_path(new=initialize)
             if initialize:
-                _require(absent(self.db))
-                # Only create absent private state directories within the workspace.
-                parent = self.workspace
-                for part in self.db.parent.relative_to(self.workspace).parts:
-                    parent /= part
-                    parent.mkdir(mode=0o700, exist_ok=True)
-                self._check_path(new=True)
-                os.close(os.open(self.db, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
-                with self._transaction(create=True):
-                    pass
+                with self._live_guard(create=True, write=True) as (fd, deadline):
+                    with self._transaction_guarded(fd, deadline, create=True):
+                        pass
             else:
                 with self._transaction(write=False):
                     pass
@@ -1583,7 +1695,8 @@ class Ledger:
         except OSError:
             raise LedgerStorageError("offline ledger storage failed") from None
 
-    def _check_path(self, *, new=False, empty=False):
+    def _check_structure(self, *, new=False):
+        """Only pathname structure and stat metadata, never file contents/sidecars."""
         _require(checked(self.workspace) == self.workspace and checked(self.db, self.workspace) == self.db)
         _require(self.db != self.workspace and ".git" not in self.db.relative_to(self.workspace).parts)
         parent = self.workspace
@@ -1597,23 +1710,103 @@ class Ledger:
             if parent == self.db.parent:
                 _require(stat.S_IMODE(info.st_mode) == 0o700)
             parent /= part
-        for suffix in ("-journal", "-wal", "-shm"):
-            _require(absent(Path(str(self.db) + suffix)))
         if absent(self.db):
-            _require(new and not empty)
-            return
+            _require(new)
+            return None
         info = self.db.lstat()
+        self._check_live_stat(info)
+        return info
+
+    @staticmethod
+    def _check_live_stat(info):
         _require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.geteuid()
                  and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size <= MAX_STATE)
+
+    def _check_live_inode(self, fd):
+        info = self._check_structure()
+        opened = os.fstat(fd)
+        self._check_live_stat(opened)
+        _require(_inode(info) == _inode(opened))
+        return opened
+
+    def _check_path(self, fd, *, empty=False):
+        """Full pre-SQLite checks under the cooperative live inode guard."""
+        info = self._check_live_inode(fd)
+        for suffix in ("-journal", "-wal", "-shm"):
+            _require(absent(Path(str(self.db) + suffix)))
         if empty:
             _require(info.st_size == 0)
             return
         regular(info, MAX_STATE)
-        with os.fdopen(os.open(self.db, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-            header = stream.read(100)
+        header = os.pread(fd, 100, 0)
         _require(header.startswith(b"SQLite format 3\0") and header[18:20] == b"\1\1"
                  and int.from_bytes(header[68:72], "big") == APP_ID
                  and int.from_bytes(header[60:64], "big") == SCHEMA_VERSION)
+
+    @contextmanager
+    def _live_guard(self, *, write, create=False, deadline=None):
+        """Serialize cooperating Core threads/processes through SQLite close.
+
+        The local mutex is needed independently of flock: closing any fd of
+        a live inode in the same process can release SQLite POSIX record locks.
+        The inode lock is advisory, not hostile-process isolation.
+        """
+        if fcntl is None:
+            raise LedgerStorageError("offline ledger storage failed")
+        if deadline is None:
+            deadline = time.monotonic() + _LIVE_TIMEOUT
+        if not _LIVE_MUTEX.acquire(timeout=_remaining(deadline)):
+            raise LedgerStorageError("offline ledger storage failed")
+        fd = None
+        locked = False
+        try:
+            _remaining(deadline)
+            info = self._check_structure(new=create)
+            if create:
+                _require(write and info is None)
+                # With no live inode, there is no cooperating writer journal
+                # to wait for. Preserve the original no-write refusal for
+                # arbitrary existing sidecars before creating any directory or DB.
+                for suffix in ("-journal", "-wal", "-shm"):
+                    _require(absent(Path(str(self.db) + suffix)))
+                parent = self.workspace
+                for part in self.db.parent.relative_to(self.workspace).parts:
+                    parent /= part
+                    parent.mkdir(mode=0o700, exist_ok=True)
+                _require(self._check_structure(new=True) is None)
+                fd = os.open(self.db, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+                info = self.db.lstat()
+            else:
+                fd = os.open(self.db, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            opened = os.fstat(fd)
+            self._check_live_stat(opened)
+            _require(_inode(opened) == _inode(info) and not os.get_inheritable(fd))
+            mode = fcntl.LOCK_EX if write else fcntl.LOCK_SH
+            while True:
+                _remaining(deadline)
+                try:
+                    fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                        raise LedgerStorageError("offline ledger storage failed") from None
+                    time.sleep(min(0.01, _remaining(deadline)))
+            # A cooperating writer's legitimate rollback journal is gone
+            # before this check. An arbitrary sidecar is still a hard denial.
+            self._check_path(fd, empty=create)
+            _remaining(deadline)
+            yield fd, deadline
+        finally:
+            try:
+                if fd is not None:
+                    try:
+                        if locked:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                    finally:
+                        os.close(fd)
+            finally:
+                _LIVE_MUTEX.release()
 
     def _checkpoint_destination(self, value, *, create):
         path = _checkpoint_path_value(value)
@@ -1642,15 +1835,16 @@ class Ledger:
 
     @contextmanager
     def _checkpoint_live(self, deadline):
-        self._check_path()
-        with closing(_checkpoint_connect(self.db, deadline)) as con:
-            _checkpoint_config(con, deadline)
-            con.execute("BEGIN")
-            # Force the first read now, pinning the same read transaction used
-            # for validation, state digest, and SQLite's backup source.
-            con.execute("SELECT count(*) FROM sqlite_schema").fetchone()
-            _checkpoint_validate(con, self.workspace, self.db, deadline)
-            yield con
+        with self._live_guard(write=False, deadline=deadline) as (fd, deadline):
+            self._check_live_inode(fd)
+            with closing(_checkpoint_connect(self.db, deadline)) as con:
+                _checkpoint_config(con, deadline)
+                con.execute("BEGIN")
+                # Force the first read now, pinning the same read transaction used
+                # for validation, state digest, and SQLite's backup source.
+                con.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+                _checkpoint_validate(con, self.workspace, self.db, deadline)
+                yield con
 
     def create_offline_checkpoint(self, backup_path: str | Path, checkpoint_id: str,
                                   binding: OfflineCheckpointBinding) -> OfflineCheckpointManifest:
@@ -1766,9 +1960,21 @@ class Ledger:
     @contextmanager
     def _transaction(self, *, create=False, write=True):
         try:
-            self._check_path(empty=create)
+            with self._live_guard(create=create, write=write) as (fd, deadline):
+                with self._transaction_guarded(fd, deadline, create=create, write=write) as con:
+                    yield con
+        except (ValueError, TypeError, KeyError, RecursionError):
+            raise LedgerRejected("offline ledger rejected") from None
+        except (sqlite3.Error, OSError):
+            raise LedgerStorageError("offline ledger storage failed") from None
+
+    @contextmanager
+    def _transaction_guarded(self, fd, deadline, *, create=False, write=True):
+        """SQLite work with an already-held local mutex and inode flock."""
+        try:
             mode = "rw" if write else "ro"
-            with closing(sqlite3.connect(self.db.as_uri() + "?mode=" + mode, uri=True, timeout=1)) as con:
+            self._check_live_inode(fd)
+            with closing(sqlite3.connect(self.db.as_uri() + "?mode=" + mode, uri=True, timeout=min(1, _remaining(deadline)))) as con:
                 con.row_factory = sqlite3.Row
                 con.execute("PRAGMA foreign_keys=ON")
                 con.execute("PRAGMA trusted_schema=OFF")
@@ -1929,7 +2135,7 @@ class Ledger:
             return self._evaluate_quota(con, request)
 
     @staticmethod
-    def _evaluate_quota(con, request, evidence=None):
+    def _evaluate_quota(con, request, evidence=None, *, own_hold=None):
             result = {"status": "denied", "request_id": request.request_id, "warning_window_ids": [], "dispatch_allowed": False}
             doc = _json(asdict(request))
             seeded = con.execute("SELECT document,digest FROM quota_requests WHERE request_id=?", (request.request_id,)).fetchone()
@@ -1944,6 +2150,8 @@ class Ledger:
                 evidence["policy_digest"] = policy_row["digest"]
             policy = _decode_quota(policy_row[0], OfflineQuotaPolicy, _quota_policy)
             i = request.intent
+            if own_hold is not None:
+                _require(own_hold == {b.window_id: b.amount for b in i.bounds})
             if ((policy.pool_id, policy.provider_id, policy.model_id, policy.policy_revision) !=
                     (i.pool_id, request.provider_id, request.model_id, i.policy_revision)
                     or request.requires_extra_paid_api or i.role == "assistant"
@@ -1988,8 +2196,14 @@ class Ledger:
                 totals = accounting[bound.window_id]
                 cap = window["cap"]
                 worker_cap = cap - window["manager_reserve"]
-                projected = totals["spent"] + totals["reserved_total"] + bound.amount
-                projected_worker = totals["worker_spent"] + totals["reserved_worker"] + bound.amount
+                # The claim's verified original reservation is already included
+                # in all held amounts. Never double count or subtract it.
+                if own_hold is not None:
+                    _require(totals["reserved_total"] >= own_hold[bound.window_id]
+                             and (not worker or totals["reserved_worker"] >= own_hold[bound.window_id]))
+                addition = bound.amount if own_hold is None else 0
+                projected = totals["spent"] + totals["reserved_total"] + addition
+                projected_worker = totals["worker_spent"] + totals["reserved_worker"] + addition
                 if projected > cap or (worker and projected_worker > worker_cap):
                     return result
                 if ((cap > 0 and 5 * projected >= 4 * cap)
@@ -2003,6 +2217,8 @@ class Ledger:
                                         "spent": totals["spent"], "worker_spent": totals["worker_spent"],
                                         "reserved_total": totals["reserved_total"], "reserved_worker": totals["reserved_worker"],
                                         "bound": bound.amount, "warning": bound.window_id in warnings})
+                if own_hold is not None:
+                    window_evidence[-1]["own_held_amount"] = own_hold[bound.window_id]
             if evidence is not None:
                 evidence["windows"] = sorted(window_evidence, key=lambda w: w["window_id"])
             return {**result, "status": "eligible", "warning_window_ids": sorted(warnings)}
@@ -2255,6 +2471,95 @@ class Ledger:
                     _require(con.execute("UPDATE operations SET broker_request_id=? WHERE operation_id=?", (rid, i.operation_id)).rowcount == 1)
                 return result
 
+    def claim_broker_offline(self, request: OfflineBrokerRequest, claim_id: str) -> dict:
+        _broker_request(request)
+        _id(claim_id)
+        doc = _json(asdict(request))
+        digest = _digest(doc)
+        rid = request.broker_request_id
+        result = _broker_claim_result(request, claim_id)
+        with self._transaction() as con:
+            fixture = con.execute("SELECT * FROM broker_requests WHERE broker_request_id=?", (rid,)).fetchone()
+            c1 = con.execute("SELECT * FROM broker_decisions WHERE broker_request_id=?", (rid,)).fetchone()
+            if (fixture is None or (fixture["document"], fixture["digest"]) != (doc, digest)
+                    or c1 is None or json.loads(c1["response"])["outcome"] != "prepared"):
+                return result
+            c1_result, c1_evidence = json.loads(c1["response"]), json.loads(c1["evidence"])
+            i = request.consent_request.intent
+            prior = con.execute("SELECT * FROM broker_claim_decisions WHERE operation_id=? OR claim_id=?", (i.operation_id, claim_id)).fetchall()
+            if prior:
+                if len(prior) == 1 and (prior[0]["broker_request_id"], prior[0]["operation_id"], prior[0]["claim_id"], prior[0]["request_digest"]) == (rid, i.operation_id, claim_id, digest):
+                    return {**json.loads(prior[0]["response"]), "status": "duplicate"}
+                raise LedgerConflict("offline ledger conflict")
+            if con.execute("SELECT 1 FROM claims WHERE claim_id=?", (claim_id,)).fetchone() is not None:
+                raise LedgerConflict("offline ledger conflict")
+            op = con.execute("SELECT * FROM operations WHERE operation_id=?", (i.operation_id,)).fetchone()
+            use = con.execute("SELECT * FROM broker_capability_uses WHERE broker_request_id=?", (rid,)).fetchone()
+            _require(op is not None and op["broker_request_id"] == rid and op["status"] == "prepared"
+                     and op["intent"] == _document(i) and op["settlement_id"] is None
+                     and op["admission_id"] == c1_result["admission_id"] == fixture["admission_id"]
+                     and use is not None and tuple(use) == (request.consent_request.capability_id, rid, i.operation_id))
+            admission = con.execute("SELECT * FROM admissions WHERE admission_id=?", (op["admission_id"],)).fetchone()
+            _require(admission is not None and admission["used"] == 1 and admission["intent"] == op["intent"]
+                     and admission["current_generation"] == i.lease_generation)
+            for table in ("claims", "inbox", "settlements"):
+                _require(con.execute(f"SELECT 1 FROM {table} WHERE operation_id=?", (i.operation_id,)).fetchone() is None)
+            reservations = con.execute("SELECT * FROM reservations WHERE operation_id=? ORDER BY reservation_id", (i.operation_id,)).fetchall()
+            own_ids = [r["reservation_id"] for r in reservations]
+            own_hold = {r["window_id"]: r["amount"] for r in reservations}
+            _require(own_ids == c1_result["reservation_ids"] and own_hold == {b.window_id: b.amount for b in i.bounds}
+                     and all(r["is_worker"] == int(i.role not in MANAGERS) for r in reservations))
+            evidence = {**_broker_evidence(con), "own_reservation_ids": own_ids, "includes_own_hold": True}
+            if not _broker_identity(request):
+                reason = "identity-mismatch"
+            else:
+                consent = self._evaluate_consent(con, request.consent_request, evidence)
+                current, origin = evidence["clock"], c1_evidence["clock"]
+                if (consent["status"] != "eligible" or evidence["current_generation"] != c1_evidence["current_generation"]
+                        or evidence["security_epoch"] != c1_evidence["security_epoch"] or current is None
+                        or current["boot_id"] != origin["boot_id"] or current["utc_ns"] < origin["utc_ns"]
+                        or current["boottime_ns"] < origin["boottime_ns"]):
+                    reason = "consent-denied"
+                else:
+                    quota = self._evaluate_quota(con, request.quota_request, evidence, own_hold=own_hold)
+                    static_fields = ("window_id", "observation_id", "observation_digest", "start_utc_ns", "end_utc_ns", "cap", "manager_reserve", "bound")
+                    same_windows = [tuple(w[k] for k in static_fields) for w in evidence["windows"]] == [tuple(w[k] for k in static_fields) for w in c1_evidence["windows"]]
+                    reason = None if quota["status"] == "eligible" and same_windows else "quota-denied"
+                    if reason is not None:
+                        evidence["windows"] = []
+            for table in ("broker_claim_decisions", "broker_claim_audit", "broker_claim_outbox"):
+                _require(con.execute(f"SELECT count(*) FROM {table}").fetchone()[0] < MAX_ROWS)
+            if reason is None:
+                _event_capacity(con)
+                _require(con.execute("SELECT count(*) FROM claims").fetchone()[0] < MAX_ROWS)
+            page_bytes = con.execute("PRAGMA page_count").fetchone()[0] * con.execute("PRAGMA page_size").fetchone()[0]
+            planned = 4 * len(_json([result, evidence]).encode())
+            if reason is None:
+                planned += 3 * len(_document(i).encode())
+            _require(page_bytes + planned <= MAX_STATE)
+            result.update(broker_audit_id=uuid4().hex, broker_outbox_id=uuid4().hex, reason=reason)
+            with _mutation(con):
+                if reason is None:
+                    claim = self._persist_claim(con, i, op["admission_id"], claim_id, evidence["clock"])
+                    result.update(status="claimed", outcome="claimed", audit_id=claim["audit_id"], outbox_id=claim["outbox_id"],
+                                  warning_window_ids=quota["warning_window_ids"])
+                event = _json(_broker_claim_event(result, evidence))
+                _require(con.execute("INSERT INTO broker_claim_audit VALUES (?,?,?)", (result["broker_audit_id"], rid, event)).rowcount == 1)
+                _require(con.execute("INSERT INTO broker_claim_outbox VALUES (?,?,?,'pending')", (result["broker_outbox_id"], rid, event)).rowcount == 1)
+                _require(con.execute("INSERT INTO broker_claim_decisions VALUES (?,?,?,?,?,?,?,?,?)", (rid, i.operation_id, claim_id, digest,
+                            _json(result), _json(evidence), claim_id if reason is None else None, result["broker_audit_id"], result["broker_outbox_id"])).rowcount == 1)
+                return result
+
+    @staticmethod
+    def _persist_claim(con, intent, admission_id, claim_id, clock):
+        claim = {"claim_id": claim_id, "operation_id": intent.operation_id, "boot_id": clock["boot_id"],
+                 "utc_ns": clock["utc_ns"], "boottime_ns": clock["boottime_ns"],
+                 "audit_id": uuid4().hex, "outbox_id": uuid4().hex}
+        _append_event(con, intent.operation_id, claim["audit_id"], claim["outbox_id"], _claim_event(intent, admission_id, claim))
+        _require(con.execute("INSERT INTO claims VALUES (?,?,?,?,?,?,?)", tuple(claim.values())).rowcount == 1)
+        _require(con.execute("UPDATE operations SET status='claimed' WHERE operation_id=? AND status='prepared'", (intent.operation_id,)).rowcount == 1)
+        return claim
+
     def claim_offline(self, operation_id: str, claim_id: str) -> dict:
         _id(operation_id)
         _id(claim_id)
@@ -2264,6 +2569,8 @@ class Ledger:
             marker = con.execute("SELECT intent,admission_id FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
             if marker is not None:
                 _require(not _broker_overlap(scope, _decode_intent(marker["intent"]), marker["admission_id"]))
+            if con.execute("SELECT 1 FROM broker_claim_decisions WHERE claim_id=?", (claim_id,)).fetchone() is not None:
+                raise LedgerConflict("offline ledger conflict")
             old = con.execute("SELECT * FROM claims WHERE operation_id=? OR claim_id=?", (operation_id, claim_id)).fetchall()
             if old:
                 if len(old) == 1 and (old[0]["operation_id"], old[0]["claim_id"]) == (operation_id, claim_id):
@@ -2282,13 +2589,8 @@ class Ledger:
             _require(clock["boot_id"] == a["boot_id"] and clock["utc_ns"] < a["expires_utc_ns"]
                      and clock["boottime_ns"] < a["expires_boottime_ns"])
             _event_capacity(con)
-            claim = {"claim_id": claim_id, "operation_id": operation_id, "boot_id": clock["boot_id"],
-                     "utc_ns": clock["utc_ns"], "boottime_ns": clock["boottime_ns"],
-                     "audit_id": uuid4().hex, "outbox_id": uuid4().hex}
             with _mutation(con):
-                _append_event(con, operation_id, claim["audit_id"], claim["outbox_id"], _claim_event(i, op["admission_id"], claim))
-                con.execute("INSERT INTO claims VALUES (?,?,?,?,?,?,?)", tuple(claim.values()))
-                con.execute("UPDATE operations SET status='claimed' WHERE operation_id=?", (operation_id,))
+                claim = self._persist_claim(con, i, op["admission_id"], claim_id, clock)
                 return _claim_response(claim, "claimed")
 
     def record_offline_receipt(self, receipt: OfflineReceipt) -> dict:
@@ -2407,6 +2709,13 @@ class Ledger:
                                       for r in con.execute("SELECT * FROM broker_audit ORDER BY event_id")]
             result["broker_outbox"] = [{"outbox_id": r["outbox_id"], "event": json.loads(r["event"]), "delivery_status": r["delivery_status"]}
                                        for r in con.execute("SELECT * FROM broker_outbox ORDER BY outbox_id")]
+            result["broker_claim_decisions"] = [{**json.loads(r["response"]), "request_digest": r["request_digest"],
+                                                 "evidence": json.loads(r["evidence"])}
+                                                for r in con.execute("SELECT * FROM broker_claim_decisions ORDER BY broker_request_id")]
+            result["broker_claim_audit"] = [{"event_id": r["event_id"], "event": json.loads(r["event"])}
+                                            for r in con.execute("SELECT * FROM broker_claim_audit ORDER BY event_id")]
+            result["broker_claim_outbox"] = [{"outbox_id": r["outbox_id"], "event": json.loads(r["event"]), "delivery_status": r["delivery_status"]}
+                                             for r in con.execute("SELECT * FROM broker_claim_outbox ORDER BY outbox_id")]
             for table, key in (("quota_policies", "policy_id"), ("quota_observations", "observation_id")):
                 result[table] = _rows(con, table, key)
                 for row in result[table]:
