@@ -280,8 +280,15 @@ class OfflineQuotaRequest:
     requires_extra_paid_api: bool
 
 
+@dataclass(frozen=True)
+class OfflineBrokerRequest:
+    broker_request_id: str
+    consent_request: OfflineConsentRequest
+    quota_request: OfflineQuotaRequest
+
+
 APP_ID = int.from_bytes(b"GAML", "big")
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 MAX_INT = (1 << 63) - 1
 MAX_STATE = 64 * 1024 * 1024
 MAX_ROWS = 4096
@@ -315,7 +322,7 @@ SCHEMA = (
     f"CREATE TABLE tasks (project_id TEXT NOT NULL, task_id TEXT NOT NULL, {STATUS}, requirement_revision TEXT NOT NULL, acceptance_revision TEXT NOT NULL, PRIMARY KEY(project_id,task_id))",
     f"CREATE TABLE attempts (project_id TEXT NOT NULL, task_id TEXT NOT NULL, attempt_id TEXT NOT NULL, branch TEXT NOT NULL, {STATUS}, base_commit TEXT NOT NULL, candidate_commit TEXT NOT NULL, test_digest TEXT NOT NULL, PRIMARY KEY(project_id,task_id,attempt_id), FOREIGN KEY(project_id,task_id) REFERENCES tasks(project_id,task_id))",
     f"CREATE TABLE runs (run_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT NOT NULL, attempt_id TEXT NOT NULL, worker_id TEXT NOT NULL, actor_id TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ({ROLE_VALUES})), {STATUS}, {_uint_column('lease_generation')}, {_uint_column('security_epoch')}, FOREIGN KEY(project_id,task_id,attempt_id) REFERENCES attempts(project_id,task_id,attempt_id))",
-    "CREATE TABLE operations (operation_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, admission_id TEXT UNIQUE NOT NULL REFERENCES admissions(admission_id), run_id TEXT UNIQUE NOT NULL REFERENCES runs(run_id), intent TEXT NOT NULL, intent_digest TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('prepared','claimed')), settlement_id TEXT UNIQUE REFERENCES settlements(settlement_id), UNIQUE(project_id,task_id,idempotency_key))",
+    "CREATE TABLE operations (operation_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, admission_id TEXT UNIQUE NOT NULL REFERENCES admissions(admission_id), run_id TEXT UNIQUE NOT NULL REFERENCES runs(run_id), intent TEXT NOT NULL, intent_digest TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('prepared','claimed')), settlement_id TEXT UNIQUE REFERENCES settlements(settlement_id), broker_request_id TEXT UNIQUE REFERENCES broker_decisions(broker_request_id), UNIQUE(project_id,task_id,idempotency_key))",
     f"CREATE TABLE reservations (reservation_id TEXT PRIMARY KEY, operation_id TEXT NOT NULL REFERENCES operations(operation_id), window_id TEXT NOT NULL REFERENCES windows(window_id), {_uint_column('amount')}, {_bool_column('is_worker')}, UNIQUE(operation_id,window_id))",
     "CREATE TABLE audit (event_id TEXT PRIMARY KEY, operation_id TEXT NOT NULL REFERENCES operations(operation_id), event TEXT NOT NULL)",
     "CREATE TABLE outbox (outbox_id TEXT PRIMARY KEY, operation_id TEXT NOT NULL REFERENCES operations(operation_id), event TEXT NOT NULL, delivery_status TEXT NOT NULL DEFAULT 'pending' CHECK(delivery_status IN ('pending','delivered')), ack_id TEXT UNIQUE REFERENCES acks(ack_id), CHECK((delivery_status='pending' AND ack_id IS NULL) OR (delivery_status='delivered' AND ack_id IS NOT NULL)))",
@@ -337,6 +344,11 @@ SCHEMA = (
     "CREATE TABLE quota_policies (policy_id TEXT PRIMARY KEY, pool_id TEXT UNIQUE NOT NULL, document TEXT NOT NULL, digest TEXT NOT NULL)",
     "CREATE TABLE quota_observations (observation_id TEXT PRIMARY KEY, window_id TEXT UNIQUE NOT NULL, document TEXT NOT NULL, digest TEXT NOT NULL)",
     "CREATE TABLE quota_requests (request_id TEXT PRIMARY KEY, document TEXT NOT NULL, digest TEXT NOT NULL)",
+    "CREATE TABLE broker_requests (broker_request_id TEXT PRIMARY KEY, admission_id TEXT UNIQUE NOT NULL, document TEXT NOT NULL, digest TEXT NOT NULL)",
+    "CREATE TABLE broker_audit (event_id TEXT PRIMARY KEY, broker_request_id TEXT UNIQUE NOT NULL REFERENCES broker_requests(broker_request_id), event TEXT NOT NULL)",
+    "CREATE TABLE broker_outbox (outbox_id TEXT PRIMARY KEY, broker_request_id TEXT UNIQUE NOT NULL REFERENCES broker_requests(broker_request_id), event TEXT NOT NULL, delivery_status TEXT NOT NULL CHECK(delivery_status='pending'))",
+    "CREATE TABLE broker_decisions (broker_request_id TEXT PRIMARY KEY REFERENCES broker_requests(broker_request_id), request_digest TEXT NOT NULL, response TEXT NOT NULL, evidence TEXT NOT NULL, prepared_operation_id TEXT UNIQUE REFERENCES operations(operation_id), admission_id TEXT UNIQUE REFERENCES admissions(admission_id), broker_audit_id TEXT UNIQUE NOT NULL REFERENCES broker_audit(event_id), broker_outbox_id TEXT UNIQUE NOT NULL REFERENCES broker_outbox(outbox_id))",
+    "CREATE TABLE broker_capability_uses (capability_id TEXT PRIMARY KEY REFERENCES capabilities(capability_id), broker_request_id TEXT UNIQUE NOT NULL REFERENCES broker_decisions(broker_request_id), operation_id TEXT UNIQUE NOT NULL REFERENCES operations(operation_id))",
 )
 
 
@@ -567,7 +579,7 @@ def _decode_consent(document, cls, validate):
     _require(type(document) is str and len(document) <= MAX_STATE)
     d = json.loads(document)
     _require(type(d) is dict)
-    if cls in (OfflineConsentDecision, OfflineCapability):
+    if cls in (OfflineConsentDecision, OfflineCapability, OfflineConsentRequest):
         d["intent"] = _decode_intent(_json(d["intent"]))
         d["effect"] = OfflineEffect(**d["effect"])
     if cls is OfflineConsentDecision:
@@ -722,6 +734,87 @@ def _validate_quota(rows):
             if cls is OfflineQuotaRequest:
                 total_bounds += len(value.intent.bounds)
                 _require(total_bounds <= MAX_ROWS)
+
+
+def _broker_request(value):
+    _require(type(value) is OfflineBrokerRequest)
+    _id(value.broker_request_id)
+    _consent_request(value.consent_request)
+    _quota_request(value.quota_request)
+
+
+def _decode_broker(document):
+    _require(type(document) is str and len(document) <= MAX_STATE)
+    d = json.loads(document)
+    _require(type(d) is dict)
+    d["consent_request"] = _decode_consent(_json(d["consent_request"]), OfflineConsentRequest, _consent_request)
+    d["quota_request"] = _decode_quota(_json(d["quota_request"]), OfflineQuotaRequest, _quota_request)
+    value = OfflineBrokerRequest(**d)
+    _broker_request(value)
+    _require(_json(asdict(value)) == document)
+    return value
+
+
+def _broker_admission(document):
+    return _digest("gam-offline-broker-admission-v1:" + document)
+
+
+def _broker_intents(request):
+    return (request.consent_request.intent, request.quota_request.intent)
+
+
+def _broker_identity(request):
+    c, q = request.consent_request, request.quota_request
+    return c.intent == q.intent and c.provider_id == q.provider_id and c.model_id == q.model_id
+
+
+def _broker_scope(requests):
+    """All fixture scopes, not merely authorized or prepared requests."""
+    tasks, ops, runs, admissions = set(), set(), set(), set()
+    for req in requests:
+        aid = _broker_admission(_json(asdict(req)))
+        _require(aid not in admissions)
+        admissions.add(aid)
+        for i in _broker_intents(req):
+            tasks.add((i.project_id, i.task_id))
+            ops.add(i.operation_id)
+            runs.add(i.run_id)
+    return tasks, ops, runs, admissions
+
+
+def _broker_overlap(scope, intent, admission_id):
+    tasks, ops, runs, admissions = scope
+    return ((intent.project_id, intent.task_id) in tasks or intent.operation_id in ops
+            or intent.run_id in runs or admission_id in admissions)
+
+
+def _broker_scope_from_db(con):
+    return _broker_scope(_decode_broker(r[0]) for r in con.execute("SELECT document FROM broker_requests"))
+
+
+def _broker_result(request):
+    return {"status": "denied", "outcome": "denied", "broker_request_id": request.broker_request_id,
+            "operation_id": request.consent_request.intent.operation_id, "admission_id": None,
+            "capability_id": request.consent_request.capability_id, "reservation_ids": [], "outbox_ids": [],
+            "warning_window_ids": [], "audit_id": None, "broker_audit_id": None, "broker_outbox_id": None,
+            "reason": None, "dispatch_allowed": False}
+
+
+def _broker_evidence(con):
+    clock = con.execute("SELECT * FROM clock").fetchone()
+    security = con.execute("SELECT epoch FROM security").fetchone()
+    return {"clock": {"boot_id": clock["boot_id"], "utc_ns": clock["utc_ns"], "boottime_ns": clock["boottime_ns"],
+                      "trusted": bool(clock["trusted"])} if clock else None,
+            "security_epoch": security[0] if security else None, "current_generation": None,
+            "principal_digest": None, "decision_digest": None, "capability_digest": None,
+            "quota_request_digest": None, "policy_digest": None, "windows": []}
+
+
+def _broker_event(result, evidence):
+    kind = "broker.prepared" if result["outcome"] == "prepared" else (
+        "broker.pause-required" if result["reason"] == "quota-denied" else "broker.denied")
+    return {"event_id": result["broker_audit_id"], "broker_request_id": result["broker_request_id"],
+            "event_type": kind, "notification_required": True, "result": result, "evidence": evidence}
 
 
 def _rows(con, table, order):
@@ -936,6 +1029,177 @@ def _validate_consent(rows, clock):
     _require(not any((history, audits, outboxes)))
 
 
+def _validate_broker_windows(request, evidence, rows, policy, clock):
+    i = request.quota_request.intent
+    windows = {r["window_id"]: r for r in rows["windows"] if r["pool_id"] == i.pool_id}
+    observations = [_decode_quota(r["document"], OfflineQuotaObservation, _quota_observation) for r in rows["quota_observations"]]
+    observations = [o for o in observations if o.pool_id == i.pool_id]
+    by_window = {o.window_id: o for o in observations}
+    active = {key for key, w in windows.items() if w["start_utc_ns"] <= clock["utc_ns"] < w["end_utc_ns"]}
+    active_obs = [o for o in observations if o.start_utc_ns <= clock["utc_ns"] < o.end_utc_ns]
+    bounds = {b.window_id: b.amount for b in i.bounds}
+    _require(_quota_periods_consistent(observations) and active == set(bounds)
+             and {o.window_id for o in active_obs} == active and len(active_obs) == len(policy.required_limits)
+             and {o.limit_id for o in active_obs} == set(policy.required_limits)
+             and {"daily", "weekly"} <= {o.kind for o in active_obs})
+    _require(type(evidence) is list and len(evidence) == len(bounds))
+    warnings = []
+    for record, window_id in zip(evidence, sorted(bounds)):
+        _require(type(record) is dict and set(record) == {"window_id", "observation_id", "observation_digest", "start_utc_ns", "end_utc_ns",
+                 "cap", "manager_reserve", "spent", "worker_spent", "reserved_total", "reserved_worker", "bound", "warning"})
+        obs, w = by_window[window_id], windows[window_id]
+        _require(_quota_window_matches(obs, w, policy) and _quota_freshness(obs, clock) == "fresh"
+                 and w["manager_reserve"] == (w["cap"] + 3) // 4)
+        if obs.kind == "daily":
+            _require(_quota_daily_matches(obs, by_window, windows, policy, clock))
+        for key in ("start_utc_ns", "end_utc_ns", "cap", "manager_reserve", "spent", "worker_spent", "reserved_total", "reserved_worker", "bound"):
+            _integer(record[key])
+        _boolean(record["warning"])
+        _require((record["window_id"], record["observation_id"], record["observation_digest"], record["bound"])
+                 == (window_id, obs.observation_id, _digest(_json(asdict(obs))), bounds[window_id]))
+        _require(all(record[k] == w[k] for k in ("start_utc_ns", "end_utc_ns", "cap", "manager_reserve")))
+        _require(record["spent"] >= w["spent"] and record["worker_spent"] >= w["worker_spent"]
+                 and record["worker_spent"] <= record["spent"] and record["reserved_worker"] <= record["reserved_total"])
+        total = record["spent"] + record["reserved_total"] + record["bound"]
+        worker_total = record["worker_spent"] + record["reserved_worker"] + record["bound"]
+        worker_cap = w["cap"] - w["manager_reserve"]
+        worker = i.role not in MANAGERS
+        _require(total <= w["cap"] and (not worker or worker_total <= worker_cap))
+        warning = (w["cap"] > 0 and 5 * total >= 4 * w["cap"]) or (worker and worker_cap > 0 and 5 * worker_total >= 4 * worker_cap)
+        _require(record["warning"] == warning)
+        if warning:
+            warnings.append(window_id)
+    return warnings
+
+
+def _validate_broker(rows, clock, security):
+    fixtures = {}
+    total_bounds = 0
+    for f in rows["broker_requests"]:
+        req = _decode_broker(f["document"])
+        total_bounds += sum(len(i.bounds) for i in _broker_intents(req))
+        _require(total_bounds <= MAX_ROWS and f["broker_request_id"] == req.broker_request_id
+                 and f["admission_id"] == _broker_admission(f["document"]) and f["digest"] == _digest(f["document"]))
+        fixtures[req.broker_request_id] = (req, f)
+    scope = _broker_scope(req for req, _ in fixtures.values())
+    if not fixtures:
+        _require(not any(rows[t] for t in ("broker_decisions", "broker_audit", "broker_outbox", "broker_capability_uses")))
+        _require(all(r["broker_request_id"] is None for r in rows["operations"]))
+        return
+    operations = {r["operation_id"]: r for r in rows["operations"]}
+    admissions = {r["admission_id"]: r for r in rows["admissions"]}
+    uses = {r["broker_request_id"]: r for r in rows["broker_capability_uses"]}
+    audits = {r["event_id"]: r for r in rows["broker_audit"]}
+    outboxes = {r["outbox_id"]: r for r in rows["broker_outbox"]}
+    principals = {r["principal_id"]: r for r in rows["principals"]}
+    decisions = {r["decision_id"]: r for r in rows["decisions"]}
+    capabilities = {r["capability_id"]: r for r in rows["capabilities"]}
+    quota_requests = {r["request_id"]: r for r in rows["quota_requests"]}
+    policies = {r["policy_id"]: r for r in rows["quota_policies"]}
+    linked_admissions, linked_ops = set(), set()
+    for row in rows["broker_decisions"]:
+        rid = row["broker_request_id"]
+        _require(rid in fixtures)
+        req, f = fixtures[rid]
+        c, q = req.consent_request, req.quota_request
+        i = c.intent
+        _require(row["request_digest"] == f["digest"])
+        result, e = json.loads(row["response"]), json.loads(row["evidence"])
+        _require(type(result) is dict and type(e) is dict and _json(result) == row["response"] and _json(e) == row["evidence"])
+        baseline = _broker_result(req)
+        _require(set(result) == set(baseline) and result["status"] == result["outcome"] and result["status"] in {"prepared", "denied"})
+        _require(set(e) == {"clock", "security_epoch", "current_generation", "principal_digest", "decision_digest", "capability_digest",
+                            "quota_request_digest", "policy_digest", "windows"})
+        historical = e["clock"]
+        _require(type(historical) is dict and set(historical) == {"boot_id", "utc_ns", "boottime_ns", "trusted"})
+        _clock(ClockSample(historical["boot_id"], historical["utc_ns"], historical["boottime_ns"]))
+        _boolean(historical["trusted"])
+        _integer(e["security_epoch"])
+        _require(e["security_epoch"] == security["epoch"] and historical["boot_id"] == clock["boot_id"]
+                 and historical["utc_ns"] <= clock["utc_ns"] and historical["boottime_ns"] <= clock["boottime_ns"])
+        if not historical["trusted"]:
+            _require(not clock["trusted"] and historical["utc_ns"] == clock["utc_ns"] and historical["boottime_ns"] == clock["boottime_ns"])
+        reason = result["reason"]
+        identity = _broker_identity(req)
+        _require((reason == "identity-mismatch") == (not identity))
+        p_row, cap_row, d_row, qr_row, pol_row = (None,) * 5
+        principal = cap = decision = policy = None
+        if identity:
+            p_row, cap_row = principals.get(c.principal_id), capabilities.get(c.capability_id)
+            if p_row and cap_row:
+                principal = _decode_consent(p_row["document"], OfflinePrincipal, _principal)
+                cap = _decode_consent(cap_row["document"], OfflineCapability, _capability)
+                d_row = decisions.get(cap.decision_id)
+                if d_row:
+                    decision = _decode_consent(d_row["document"], OfflineConsentDecision, _decision)
+            if reason != "consent-denied":
+                qr_row = quota_requests.get(q.request_id)
+                if qr_row and qr_row["document"] == _json(asdict(q)):
+                    pol_row = policies.get(q.policy_id)
+                    if pol_row:
+                        policy = _decode_quota(pol_row["document"], OfflineQuotaPolicy, _quota_policy)
+        for key, linked in (("principal_digest", p_row), ("capability_digest", cap_row), ("decision_digest", d_row),
+                            ("quota_request_digest", qr_row), ("policy_digest", pol_row)):
+            _require(e[key] == (linked["digest"] if linked else None))
+        if d_row:
+            _integer(e["current_generation"])
+            _require(e["current_generation"] in {decision.generation, d_row["current_generation"]})
+        else:
+            _require(e["current_generation"] is None)
+        _id(row["broker_audit_id"])
+        _id(row["broker_outbox_id"])
+        baseline.update(broker_audit_id=row["broker_audit_id"], broker_outbox_id=row["broker_outbox_id"], reason=reason)
+        if result["outcome"] == "prepared":
+            _require(reason is None and identity and all((principal, cap, decision, policy)) and historical["trusted"])
+            _require(principal.role != "assistant" and all(getattr(principal, key) == getattr(i, key) for key in ("project_id", "task_id", "attempt_id", "run_id", "worker_id", "actor_id", "role"))
+                     and principal.provider_id == c.provider_id and principal.model_id == c.model_id
+                     and principal.principal_id == c.principal_id == cap.principal_id == decision.principal_id
+                     and decision.intent == cap.intent == i and decision.effect == cap.effect == c.effect
+                     and decision.decision == "Allowed" and set(decision.allowed_layers) == CONSENT_LAYERS and cap.single_use and not cap.delegable
+                     and e["current_generation"] == decision.generation == cap.generation == i.lease_generation < MAX_INT
+                     and e["security_epoch"] == decision.security_epoch == cap.security_epoch == i.security_epoch
+                     and historical["boot_id"] == decision.boot_id == cap.boot_id
+                     and historical["utc_ns"] < cap.expires_utc_ns <= decision.expires_utc_ns
+                     and historical["boottime_ns"] < cap.expires_boottime_ns <= decision.expires_boottime_ns)
+            _require(not q.requires_extra_paid_api and (policy.pool_id, policy.provider_id, policy.model_id, policy.policy_revision)
+                     == (i.pool_id, q.provider_id, q.model_id, i.policy_revision))
+            warnings = _validate_broker_windows(req, e["windows"], rows, policy, historical)
+            op_id, aid = i.operation_id, f["admission_id"]
+            _require(row["prepared_operation_id"] == op_id and row["admission_id"] == aid)
+            op, admission = operations.get(op_id), admissions.get(aid)
+            _require(op is not None and admission is not None and op["broker_request_id"] == rid and op["status"] == "prepared"
+                     and op["admission_id"] == aid and op["intent"] == admission["intent"] == _document(i)
+                     and admission["used"] == 1 and admission["revoked"] == 0 and admission["current_generation"] == i.lease_generation
+                     and admission["boot_id"] == cap.boot_id and admission["expires_utc_ns"] == min(cap.expires_utc_ns, decision.expires_utc_ns)
+                     and admission["expires_boottime_ns"] == min(cap.expires_boottime_ns, decision.expires_boottime_ns))
+            use = uses.pop(rid, None)
+            _require(use is not None and tuple(use.values()) == (c.capability_id, rid, op_id))
+            reservations = sorted(r["reservation_id"] for r in rows["reservations"] if r["operation_id"] == op_id)
+            original_audit = [r for r in rows["audit"] if r["operation_id"] == op_id]
+            original_outbox = [r for r in rows["outbox"] if r["operation_id"] == op_id]
+            _require(len(original_audit) == len(original_outbox) == 1)
+            audit_id = original_audit[0]["event_id"]
+            _require(original_audit[0]["event"] == _json(_event(i, aid, historical, audit_id)))
+            baseline.update(status="prepared", outcome="prepared", admission_id=aid, audit_id=audit_id,
+                            reservation_ids=reservations, outbox_ids=[original_outbox[0]["outbox_id"]], warning_window_ids=warnings)
+            linked_admissions.add(aid)
+            linked_ops.add(op_id)
+        else:
+            _require(reason in {"identity-mismatch", "consent-denied", "quota-denied"} and row["prepared_operation_id"] is None
+                     and row["admission_id"] is None and e["windows"] == [] and rid not in uses)
+        _require(_json(result) == _json(baseline))
+        audit, outbox = audits.pop(row["broker_audit_id"], None), outboxes.pop(row["broker_outbox_id"], None)
+        event = _json(_broker_event(result, e))
+        _require(audit is not None and outbox is not None and audit["broker_request_id"] == outbox["broker_request_id"] == rid
+                 and audit["event"] == outbox["event"] == event and outbox["delivery_status"] == "pending")
+    _require(not any((uses, audits, outboxes)))
+    for aid, admission in admissions.items():
+        _require(_broker_overlap(scope, _decode_intent(admission["intent"]), aid) == (aid in linked_admissions))
+    for op_id, op in operations.items():
+        _require((op["broker_request_id"] is not None) == (op_id in linked_ops))
+        _require(_broker_overlap(scope, _decode_intent(op["intent"]), op["admission_id"]) == (op_id in linked_ops))
+
+
 def _validate_state(con):
     """Check the complete WP1A state, including invariants beyond SQLite FKs.
 
@@ -946,7 +1210,8 @@ def _validate_state(con):
               "operations", "reservations", "audit", "outbox", "receipt_fixtures", "claims", "inbox", "cursors", "acks",
               "settlement_fixtures", "settlements", "pool_blocks", "principals", "decisions", "capabilities",
               "revocation_fixtures", "revocations", "consent_audit", "consent_outbox", "quota_policies",
-              "quota_observations", "quota_requests")
+              "quota_observations", "quota_requests", "broker_requests", "broker_decisions", "broker_audit", "broker_outbox",
+              "broker_capability_uses")
     rows = {}
     for table in tables:
         _require(con.execute(f"SELECT count(*) FROM {table}").fetchone()[0] <= MAX_ROWS)
@@ -963,6 +1228,7 @@ def _validate_state(con):
         _require(type(flag) is int and flag in (0, 1))
     _validate_consent(rows, clock)
     _validate_quota(rows)
+    _validate_broker(rows, clock, security)
     windows = {}
     for row in rows["windows"]:
         w = WindowLimit(**row)
@@ -1552,7 +1818,8 @@ class Ledger:
                               revocations: tuple[OfflineRevocation, ...] = (),
                               quota_policies: tuple[OfflineQuotaPolicy, ...] = (),
                               quota_observations: tuple[OfflineQuotaObservation, ...] = (),
-                              quota_requests: tuple[OfflineQuotaRequest, ...] = ()) -> None:
+                              quota_requests: tuple[OfflineQuotaRequest, ...] = (),
+                              broker_requests: tuple[OfflineBrokerRequest, ...] = ()) -> None:
         _clock(clock)
         _integer(security_epoch)
         _boolean(locked)
@@ -1560,6 +1827,14 @@ class Ledger:
         _tuple(admissions, OfflineAdmission)
         _tuple(receipts, OfflineReceipt)
         _tuple(settlements, OfflineSettlement)
+        _tuple(broker_requests, OfflineBrokerRequest)
+        broker_bounds = 0
+        for req in broker_requests:
+            _broker_request(req)
+            broker_bounds += sum(len(i.bounds) for i in _broker_intents(req))
+            _require(broker_bounds <= MAX_ROWS)
+        _require(len({r.broker_request_id for r in broker_requests}) == len(broker_requests))
+        broker_scope = _broker_scope(broker_requests)
         consent_records = tuple(zip(CONSENT_FIXTURES, (principals, decisions, capabilities, revocations)))
         quota_records = tuple(zip(QUOTA_FIXTURES, (quota_policies, quota_observations, quota_requests)))
         quota_bounds = 0
@@ -1607,6 +1882,7 @@ class Ledger:
         for a in admissions:
             _admission(a)
             _require(all(b.window_id in by_id and by_id[b.window_id].pool_id == a.intent.pool_id for b in a.intent.bounds))
+            _require(not _broker_overlap(broker_scope, a.intent, a.admission_id))
         _require(len({a.admission_id for a in admissions}) == len(admissions))
         for r in receipts:
             _offline_receipt(r)
@@ -1642,18 +1918,30 @@ class Ledger:
                         con.execute(f"INSERT INTO {table} VALUES (?,?,?)", values)
                     else:
                         con.execute(f"INSERT INTO {table} VALUES (?,?,?,?)", (values[0], getattr(record, secondary), *values[1:]))
+            for request in broker_requests:
+                doc = _json(asdict(request))
+                if con.execute("INSERT INTO broker_requests VALUES (?,?,?,?)", (request.broker_request_id, _broker_admission(doc), doc, _digest(doc))).rowcount != 1:
+                    raise LedgerStorageError("offline ledger storage failed")
 
     def evaluate_offline_quota(self, request: OfflineQuotaRequest) -> dict:
         _quota_request(request)
-        result = {"status": "denied", "request_id": request.request_id, "warning_window_ids": [], "dispatch_allowed": False}
-        doc = _json(asdict(request))
         with self._transaction(write=False) as con:
+            return self._evaluate_quota(con, request)
+
+    @staticmethod
+    def _evaluate_quota(con, request, evidence=None):
+            result = {"status": "denied", "request_id": request.request_id, "warning_window_ids": [], "dispatch_allowed": False}
+            doc = _json(asdict(request))
             seeded = con.execute("SELECT document,digest FROM quota_requests WHERE request_id=?", (request.request_id,)).fetchone()
+            if evidence is not None and seeded is not None:
+                evidence["quota_request_digest"] = seeded["digest"]
             if seeded is None or tuple(seeded) != (doc, _digest(doc)):
                 return result
-            policy_row = con.execute("SELECT document FROM quota_policies WHERE policy_id=?", (request.policy_id,)).fetchone()
+            policy_row = con.execute("SELECT document,digest FROM quota_policies WHERE policy_id=?", (request.policy_id,)).fetchone()
             if policy_row is None:
                 return result
+            if evidence is not None:
+                evidence["policy_digest"] = policy_row["digest"]
             policy = _decode_quota(policy_row[0], OfflineQuotaPolicy, _quota_policy)
             i = request.intent
             if ((policy.pool_id, policy.provider_id, policy.model_id, policy.policy_revision) !=
@@ -1693,6 +1981,7 @@ class Ledger:
             accounting = _accounting(_rows(con, "windows", "window_id"), _rows(con, "reservations", "reservation_id"),
                                      _rows(con, "settlements", "ordinal"))
             warnings = []
+            window_evidence = []
             worker = i.role not in MANAGERS
             for bound in i.bounds:
                 window = windows[bound.window_id]
@@ -1706,14 +1995,31 @@ class Ledger:
                 if ((cap > 0 and 5 * projected >= 4 * cap)
                         or (worker and worker_cap > 0 and 5 * projected_worker >= 4 * worker_cap)):
                     warnings.append(bound.window_id)
+                obs = by_window[bound.window_id]
+                window_evidence.append({"window_id": bound.window_id, "observation_id": obs.observation_id,
+                                        "observation_digest": _digest(_json(asdict(obs))),
+                                        "start_utc_ns": window["start_utc_ns"], "end_utc_ns": window["end_utc_ns"],
+                                        "cap": cap, "manager_reserve": window["manager_reserve"],
+                                        "spent": totals["spent"], "worker_spent": totals["worker_spent"],
+                                        "reserved_total": totals["reserved_total"], "reserved_worker": totals["reserved_worker"],
+                                        "bound": bound.amount, "warning": bound.window_id in warnings})
+            if evidence is not None:
+                evidence["windows"] = sorted(window_evidence, key=lambda w: w["window_id"])
             return {**result, "status": "eligible", "warning_window_ids": sorted(warnings)}
 
     def evaluate_offline_consent(self, request: OfflineConsentRequest) -> dict:
         _consent_request(request)
-        result = {"status": "denied", "request_id": request.request_id, "dispatch_allowed": False}
         with self._transaction(write=False) as con:
-            p = con.execute("SELECT document FROM principals WHERE principal_id=?", (request.principal_id,)).fetchone()
-            c = con.execute("SELECT document FROM capabilities WHERE capability_id=?", (request.capability_id,)).fetchone()
+            return self._evaluate_consent(con, request)
+
+    @staticmethod
+    def _evaluate_consent(con, request, evidence=None):
+            result = {"status": "denied", "request_id": request.request_id, "dispatch_allowed": False}
+            p = con.execute("SELECT document,digest FROM principals WHERE principal_id=?", (request.principal_id,)).fetchone()
+            c = con.execute("SELECT document,digest FROM capabilities WHERE capability_id=?", (request.capability_id,)).fetchone()
+            if evidence is not None:
+                evidence["principal_digest"] = p["digest"] if p else None
+                evidence["capability_digest"] = c["digest"] if c else None
             if p is None or c is None:
                 return result
             principal = _decode_consent(p[0], OfflinePrincipal, _principal)
@@ -1721,6 +2027,9 @@ class Ledger:
             d = con.execute("SELECT * FROM decisions WHERE decision_id=?", (cap.decision_id,)).fetchone()
             if d is None:
                 return result
+            if evidence is not None:
+                evidence["decision_digest"] = d["digest"]
+                evidence["current_generation"] = d["current_generation"]
             decision = _decode_consent(d["document"], OfflineConsentDecision, _decision)
             clock = con.execute("SELECT * FROM clock").fetchone()
             security = con.execute("SELECT * FROM security").fetchone()
@@ -1806,6 +2115,7 @@ class Ledger:
         document = _document(intent)
         digest = hashlib.sha256(document.encode()).hexdigest()
         with self._transaction() as con:
+            _require(not _broker_overlap(_broker_scope_from_db(con), intent, admission_id))
             scope = (intent.project_id, intent.task_id)
             prior = con.execute("SELECT * FROM operations WHERE operation_id=? OR (project_id=? AND task_id=? AND idempotency_key=?)",
                                 (intent.operation_id, *scope, intent.idempotency_key)).fetchall()
@@ -1844,7 +2154,9 @@ class Ledger:
             # Any failure during persistence is a storage failure, not a
             # policy denial. The enclosing transaction rolls back every row.
             try:
-                return self._persist_prepared(con, intent, admission_id, document, digest, clock, worker)
+                response = self._persist_prepared(con, intent, admission_id, document, digest, clock, worker)
+                _validate_state(con)
+                return response
             except Exception:
                 raise LedgerStorageError("offline ledger storage failed") from None
 
@@ -1856,7 +2168,7 @@ class Ledger:
                     f"agents/{intent.task_id}/{intent.attempt_id}", "prepared", intent.base_commit, intent.candidate_commit, intent.test_digest))
         con.execute("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?)", (intent.run_id, *scope, intent.attempt_id,
                     intent.worker_id, intent.actor_id, intent.role, "prepared", intent.lease_generation, intent.security_epoch))
-        con.execute("INSERT INTO operations VALUES (?,?,?,?,?,?,?,?,?,NULL)", (intent.operation_id, *scope,
+        con.execute("INSERT INTO operations VALUES (?,?,?,?,?,?,?,?,?,NULL,NULL)", (intent.operation_id, *scope,
                     intent.idempotency_key, admission_id, intent.run_id, document, digest, "prepared"))
         for bound in intent.bounds:
             con.execute("INSERT INTO reservations VALUES (?,?,?,?,?)", (uuid4().hex, intent.operation_id, bound.window_id, bound.amount, worker))
@@ -1864,13 +2176,94 @@ class Ledger:
         event = _event(intent, admission_id, clock, eid)
         con.execute("INSERT INTO audit VALUES (?,?,?)", (eid, intent.operation_id, _json(event)))
         con.execute("INSERT INTO outbox (outbox_id,operation_id,event) VALUES (?,?,?)", (uuid4().hex, intent.operation_id, _json(event)))
-        _validate_state(con)
         return self._receipt(con, intent, "prepared")
+
+    def prepare_broker_offline(self, request: OfflineBrokerRequest) -> dict:
+        _broker_request(request)
+        doc = _json(asdict(request))
+        digest = _digest(doc)
+        rid = request.broker_request_id
+        result = _broker_result(request)
+        with self._transaction() as con:
+            seed = con.execute("SELECT * FROM broker_requests WHERE broker_request_id=?", (rid,)).fetchone()
+            prior = con.execute("SELECT * FROM broker_decisions WHERE broker_request_id=?", (rid,)).fetchone()
+            if prior is not None:
+                if seed["document"] != doc or prior["request_digest"] != digest:
+                    raise LedgerConflict("offline ledger conflict")
+                return {**json.loads(prior["response"]), "status": "duplicate"}
+            if seed is None or (seed["document"], seed["digest"]) != (doc, digest):
+                return result
+            for i in _broker_intents(request):
+                if (con.execute("SELECT 1 FROM operations WHERE operation_id=? OR run_id=? OR (project_id=? AND task_id=?)",
+                                (i.operation_id, i.run_id, i.project_id, i.task_id)).fetchone()
+                        or con.execute("SELECT 1 FROM tasks WHERE project_id=? AND task_id=?", (i.project_id, i.task_id)).fetchone()
+                        or con.execute("SELECT 1 FROM runs WHERE run_id=?", (i.run_id,)).fetchone()):
+                    raise LedgerConflict("offline ledger conflict")
+            if (con.execute("SELECT 1 FROM broker_capability_uses WHERE capability_id=?", (request.consent_request.capability_id,)).fetchone()
+                    or con.execute("SELECT 1 FROM admissions WHERE admission_id=?", (seed["admission_id"],)).fetchone()):
+                raise LedgerConflict("offline ledger conflict")
+            evidence = _broker_evidence(con)
+            if not _broker_identity(request):
+                reason = "identity-mismatch"
+            elif self._evaluate_consent(con, request.consent_request, evidence)["status"] != "eligible":
+                reason = "consent-denied"
+            else:
+                quota = self._evaluate_quota(con, request.quota_request, evidence)
+                reason = None if quota["status"] == "eligible" else "quota-denied"
+            i = request.consent_request.intent
+            for table in ("broker_decisions", "broker_audit", "broker_outbox"):
+                _require(con.execute(f"SELECT count(*) FROM {table}").fetchone()[0] < MAX_ROWS)
+            if reason is None:
+                for table in ("admissions", "operations", "tasks", "attempts", "runs", "broker_capability_uses"):
+                    _require(con.execute(f"SELECT count(*) FROM {table}").fetchone()[0] < MAX_ROWS)
+                bound_count = sum(len(_decode_intent(r[0]).bounds) for r in con.execute("SELECT intent FROM admissions"))
+                _require(bound_count + len(i.bounds) <= MAX_ROWS)
+                _require(con.execute("SELECT count(*) FROM reservations").fetchone()[0] + len(i.bounds) <= MAX_ROWS)
+                _event_capacity(con)
+            # Deterministic conservative data budget before the mutation. SQLite
+            # still enforces its actual page cap; unexpected I/O is StorageError.
+            page_bytes = con.execute("PRAGMA page_count").fetchone()[0] * con.execute("PRAGMA page_size").fetchone()[0]
+            maximum_response = {**result, "reservation_ids": ["x" * 32] * len(i.bounds),
+                                "warning_window_ids": [b.window_id for b in i.bounds]}
+            planned = 4 * len(_json([maximum_response, evidence]).encode())
+            if reason is None:
+                planned += 5 * len(_document(i).encode()) + 256 * len(i.bounds)
+            _require(page_bytes + planned <= MAX_STATE)
+            result.update(broker_audit_id=uuid4().hex, broker_outbox_id=uuid4().hex, reason=reason)
+            with _mutation(con):
+                if reason is None:
+                    cap_row = con.execute("SELECT document FROM capabilities WHERE capability_id=?", (request.consent_request.capability_id,)).fetchone()
+                    cap = _decode_consent(cap_row[0], OfflineCapability, _capability)
+                    d = _decode_consent(con.execute("SELECT document FROM decisions WHERE decision_id=?", (cap.decision_id,)).fetchone()[0], OfflineConsentDecision, _decision)
+                    aid = seed["admission_id"]
+                    clock = evidence["clock"]
+                    intent_doc = _document(i)
+                    _require(con.execute("INSERT INTO admissions VALUES (?,?,?,?,?,?,0,0)", (aid, intent_doc, cap.boot_id,
+                                min(cap.expires_utc_ns, d.expires_utc_ns), min(cap.expires_boottime_ns, d.expires_boottime_ns), cap.generation)).rowcount == 1)
+                    prepared = self._persist_prepared(con, i, aid, intent_doc, _digest(intent_doc), clock, i.role not in MANAGERS)
+                    audit = con.execute("SELECT event_id FROM audit WHERE operation_id=?", (i.operation_id,)).fetchone()[0]
+                    result.update(status="prepared", outcome="prepared", admission_id=aid, audit_id=audit,
+                                  reservation_ids=prepared["reservation_ids"], outbox_ids=prepared["outbox_ids"],
+                                  warning_window_ids=quota["warning_window_ids"])
+                event = _json(_broker_event(result, evidence))
+                _require(con.execute("INSERT INTO broker_audit VALUES (?,?,?)", (result["broker_audit_id"], rid, event)).rowcount == 1)
+                _require(con.execute("INSERT INTO broker_outbox VALUES (?,?,?,'pending')", (result["broker_outbox_id"], rid, event)).rowcount == 1)
+                _require(con.execute("INSERT INTO broker_decisions VALUES (?,?,?,?,?,?,?,?)", (rid, digest, _json(result), _json(evidence),
+                            i.operation_id if reason is None else None, result["admission_id"], result["broker_audit_id"], result["broker_outbox_id"])).rowcount == 1)
+                if reason is None:
+                    _require(con.execute("INSERT INTO broker_capability_uses VALUES (?,?,?)", (result["capability_id"], rid, i.operation_id)).rowcount == 1)
+                    _require(con.execute("UPDATE operations SET broker_request_id=? WHERE operation_id=?", (rid, i.operation_id)).rowcount == 1)
+                return result
 
     def claim_offline(self, operation_id: str, claim_id: str) -> dict:
         _id(operation_id)
         _id(claim_id)
         with self._transaction() as con:
+            scope = _broker_scope_from_db(con)
+            _require(operation_id not in scope[1])
+            marker = con.execute("SELECT intent,admission_id FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
+            if marker is not None:
+                _require(not _broker_overlap(scope, _decode_intent(marker["intent"]), marker["admission_id"]))
             old = con.execute("SELECT * FROM claims WHERE operation_id=? OR claim_id=?", (operation_id, claim_id)).fetchall()
             if old:
                 if len(old) == 1 and (old[0]["operation_id"], old[0]["claim_id"]) == (operation_id, claim_id):
@@ -2006,6 +2399,14 @@ class Ledger:
             result["receipt_fixtures"] = [dict(r) for r in con.execute("SELECT event_id,digest FROM receipt_fixtures ORDER BY event_id")]
             result["settlement_fixtures"] = [dict(r) for r in con.execute("SELECT settlement_id,digest FROM settlement_fixtures ORDER BY settlement_id")]
             result["quota_requests"] = [dict(r) for r in con.execute("SELECT request_id,digest FROM quota_requests ORDER BY request_id")]
+            result["broker_requests"] = [dict(r) for r in con.execute("SELECT broker_request_id,digest FROM broker_requests ORDER BY broker_request_id")]
+            result["broker_decisions"] = [{**json.loads(r["response"]), "request_digest": r["request_digest"],
+                                           "evidence": json.loads(r["evidence"])}
+                                          for r in con.execute("SELECT * FROM broker_decisions ORDER BY broker_request_id")]
+            result["broker_audit"] = [{"event_id": r["event_id"], "event": json.loads(r["event"])}
+                                      for r in con.execute("SELECT * FROM broker_audit ORDER BY event_id")]
+            result["broker_outbox"] = [{"outbox_id": r["outbox_id"], "event": json.loads(r["event"]), "delivery_status": r["delivery_status"]}
+                                       for r in con.execute("SELECT * FROM broker_outbox ORDER BY outbox_id")]
             for table, key in (("quota_policies", "policy_id"), ("quota_observations", "observation_id")):
                 result[table] = _rows(con, table, key)
                 for row in result[table]:
