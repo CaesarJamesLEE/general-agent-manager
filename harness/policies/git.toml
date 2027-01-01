@@ -1,0 +1,14 @@
+schema_version = 1
+default_branch = "stable"
+protected_targets = ["test", "dev", "stable", "main"]
+attempt_pattern = "agents/<task>/<attempt>"
+attempt_pr_target = "test"
+integration = "merge"
+feature = "squash"
+milestone = "squash"
+release = "squash_and_tag"
+isolate_writable_worktrees = true
+retest_on_target_change = true
+require_promotion_ledger = true
+allow_force_push = false
+allow_tag_replacement = false

@@ -1,0 +1,38 @@
+name: Harness
+
+"on": [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Validate harness
+        run: python -I -B harness/scripts/validate.py
+      - name: Test validator and rejection cases
+        run: python -I -B -m unittest discover -s harness/scripts -v
+
+  container:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Build validation image
+        run: docker build --network=none --tag gam-harness:ci .
+      - name: Run offline as the image user
+        run: docker run --rm --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges gam-harness:ci

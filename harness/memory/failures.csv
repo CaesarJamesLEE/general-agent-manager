@@ -1,0 +1,2 @@
+id,revision,observation,cause,regression_case,evidence
+F-001,2027-01-02.1,Hosted Python setup failed before tests; container job passed,Incorrect commit pin for actions/setup-python v6.2.0,test_ci_rejects_unverified_action_pin,GitHub Actions run 53167721747; official release tag resolved via GitHub API

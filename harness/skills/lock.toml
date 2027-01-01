@@ -1,0 +1,3 @@
+schema_version = 1
+# No external skills are approved or required for this bootstrap.
+skills = []

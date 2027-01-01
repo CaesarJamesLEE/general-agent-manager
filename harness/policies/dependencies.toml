@@ -1,0 +1,13 @@
+schema_version = 1
+prefer = ["existing_tool", "library_or_api", "fork", "isolated_module", "design", "new_code"]
+review = ["source", "revision", "license", "permissions", "transitive_dependencies", "rollback"]
+measure = ["install_size", "cold_start", "idle_memory", "idle_cpu", "disk_io", "tests", "concurrency"]
+threshold_basis = "measured_baseline"
+automatic_install = false
+shared_cache = "verified_public_read_only"
+private_cache = "workspace"
+writable_outputs = "attempt"
+protect_recovery_pins = true
+lookup = "cache_first"
+verify = ["source", "version", "hash", "freshness"]
+miss_grants_access = false

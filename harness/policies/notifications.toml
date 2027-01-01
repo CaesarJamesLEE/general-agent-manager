@@ -1,0 +1,12 @@
+schema_version = 1
+mandatory = ["high_risk_before", "high_risk_result", "security_incident"]
+storage = "durable_outbox"
+audit_required = true
+persist_before_effect = true
+missing_evidence = "block_side_effects"
+delivery_required_for_execution = false
+delivery_grants_consent = false
+execution_requires = ["current_authorization", "safety_gates", "durable_evidence"]
+retain = ["original_time", "operation_id", "event_id", "scope", "consent_version", "outcome"]
+delivery = ["deduplicate", "replay_on_reconnect"]
+customizable = ["timing", "content", "interval", "milestones", "daily_report"]
