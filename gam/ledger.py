@@ -344,8 +344,41 @@ class OfflineBrokerFrameFixture:
     response_digest: str
 
 
+@dataclass(frozen=True)
+class OfflineWatchdogConfig:
+    config_id: str
+    revision: str
+    timezone: str
+    disconnect_ns: int = 180_000_000_000
+    pause_ns: int = 720_000_000_000
+
+
+@dataclass(frozen=True)
+class OfflineWatchRun:
+    run_id: str
+    broker_request_id: str
+    operation_id: str
+    claim_id: str
+    binding_id: str
+    session_id: str
+    config_id: str
+    ownership_token: str
+    location: str
+
+
+@dataclass(frozen=True)
+class OfflineWatchEvent:
+    event_id: str
+    run_id: str
+    ownership_token: str
+    lease_generation: int
+    security_epoch: int
+    kind: str
+    evidence_digest: str
+
+
 APP_ID = int.from_bytes(b"GAML", "big")
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 MAX_INT = (1 << 63) - 1
 MAX_STATE = 64 * 1024 * 1024
 MAX_ROWS = 4096
@@ -419,6 +452,14 @@ SCHEMA = (
     "CREATE TABLE worker_outbox (outbox_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, event_type TEXT NOT NULL CHECK(event_type IN ('worker.bound','broker.response-prepared','broker.denied')), event TEXT NOT NULL, delivery_status TEXT NOT NULL CHECK(delivery_status='pending'), UNIQUE(session_id,event_type))",
     f"CREATE TABLE worker_sessions (session_id TEXT PRIMARY KEY, binding_id TEXT UNIQUE NOT NULL REFERENCES worker_bindings(binding_id), operation_id TEXT UNIQUE NOT NULL REFERENCES operations(operation_id), spec_id TEXT NOT NULL REFERENCES worker_specs(spec_id), broker_request_id TEXT NOT NULL REFERENCES broker_claim_decisions(broker_request_id), claim_id TEXT NOT NULL REFERENCES claims(claim_id), ownership_token TEXT UNIQUE NOT NULL, binding_digest TEXT NOT NULL, spec_digest TEXT NOT NULL, boot_id TEXT NOT NULL, {_uint_column('utc_ns')}, {_uint_column('boottime_ns')}, {_uint_column('generation')}, {_uint_column('security_epoch')}, audit_id TEXT UNIQUE NOT NULL REFERENCES worker_audit(event_id), outbox_id TEXT UNIQUE NOT NULL REFERENCES worker_outbox(outbox_id), {_bool_column('closed')})",
     f"CREATE TABLE broker_frame_decisions (session_id TEXT PRIMARY KEY REFERENCES worker_sessions(session_id), {_uint_column('frame_size')}, frame_digest TEXT, request_id TEXT, outcome TEXT NOT NULL CHECK(outcome IN ('prepared','denied')), reason TEXT, response_digest TEXT, response_size INTEGER CHECK(response_size IS NULL OR (typeof(response_size)='integer' AND response_size>0)), boot_id TEXT NOT NULL, {_uint_column('utc_ns')}, {_uint_column('boottime_ns')}, {_bool_column('trusted')}, audit_id TEXT UNIQUE NOT NULL REFERENCES worker_audit(event_id), outbox_id TEXT UNIQUE NOT NULL REFERENCES worker_outbox(outbox_id))",
+    "CREATE TABLE watchdog_configs (config_id TEXT PRIMARY KEY, document TEXT NOT NULL, digest TEXT NOT NULL)",
+    "CREATE TABLE watch_run_fixtures (run_id TEXT PRIMARY KEY, operation_id TEXT UNIQUE NOT NULL, document TEXT NOT NULL, digest TEXT NOT NULL)",
+    "CREATE TABLE watch_event_fixtures (event_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES watch_run_fixtures(run_id), document TEXT NOT NULL, digest TEXT NOT NULL)",
+    f"CREATE TABLE watch_runs (run_id TEXT PRIMARY KEY REFERENCES watch_run_fixtures(run_id), config_digest TEXT NOT NULL, original_claim_clock TEXT NOT NULL, registered_clock TEXT NOT NULL, registration_stop_id TEXT UNIQUE REFERENCES watch_stops(stop_id), last_contact_clock TEXT NOT NULL, pause_clock TEXT, {_uint_column('lease_generation')}, {_uint_column('current_generation')}, {_uint_column('security_epoch')}, {_bool_column('fenced')}, stop_id TEXT UNIQUE REFERENCES watch_stops(stop_id), logical_state TEXT NOT NULL CHECK(logical_state IN ('tracking','paused','failed','sleep-requested','stop-required')), {_bool_column('checkpoint_required')}, checkpoint_ref TEXT CHECK(checkpoint_ref IS NULL))",
+    f"CREATE TABLE watch_events (event_id TEXT PRIMARY KEY REFERENCES watch_event_fixtures(event_id), run_id TEXT NOT NULL REFERENCES watch_runs(run_id), {_uint_column('ordinal')} CHECK(ordinal>0), document TEXT NOT NULL, digest TEXT NOT NULL, observed_clock TEXT NOT NULL, UNIQUE(run_id,ordinal))",
+    "CREATE TABLE watch_audit (event_id TEXT PRIMARY KEY, run_id TEXT UNIQUE NOT NULL REFERENCES watch_runs(run_id), event TEXT NOT NULL)",
+    "CREATE TABLE watch_outbox (outbox_id TEXT PRIMARY KEY, run_id TEXT UNIQUE NOT NULL REFERENCES watch_runs(run_id), event TEXT NOT NULL, delivery_status TEXT NOT NULL CHECK(delivery_status='pending'))",
+    f"CREATE TABLE watch_stops (stop_id TEXT PRIMARY KEY, run_id TEXT UNIQUE NOT NULL REFERENCES watch_runs(run_id), event TEXT NOT NULL, consent_state TEXT, rejected_event TEXT, {_bool_column('at_registration')}, audit_id TEXT UNIQUE NOT NULL REFERENCES watch_audit(event_id), outbox_id TEXT UNIQUE NOT NULL REFERENCES watch_outbox(outbox_id))",
 )
 
 
@@ -1025,6 +1066,142 @@ def _worker_frame_event(session, row):
             "response_size": row["response_size"], "boot_id": row["boot_id"], "utc_ns": row["utc_ns"],
             "boottime_ns": row["boottime_ns"], "trusted": bool(row["trusted"]),
             "delivery": "unknown" if row["outcome"] == "prepared" else "none", "dispatch_allowed": False}
+
+
+def _watch_config(value):
+    _require(type(value) is OfflineWatchdogConfig)
+    _id(value.config_id)
+    _ascii(value.revision)
+    _require(type(value.timezone) is str and value.timezone == "UTC")
+    for duration in (value.disconnect_ns, value.pause_ns):
+        _integer(duration)
+        _require(duration > 0)
+
+
+def _watch_run(value):
+    _require(type(value) is OfflineWatchRun)
+    for field in ("run_id", "broker_request_id", "operation_id", "claim_id", "binding_id", "session_id", "config_id", "ownership_token"):
+        _id(getattr(value, field))
+    _require(type(value.location) is str and value.location in {"local", "remote"})
+
+
+def _watch_event(value):
+    _require(type(value) is OfflineWatchEvent)
+    for field in ("event_id", "run_id", "ownership_token"):
+        _id(getattr(value, field))
+    _integer(value.lease_generation)
+    _integer(value.security_epoch)
+    _require(type(value.kind) is str and value.kind in {"heartbeat", "pause", "client-closed"})
+    _hex(value.evidence_digest, (64,))
+
+
+def _decode_watch(document, cls, validate):
+    _require(type(document) is str and len(document) <= MAX_STATE)
+    data = json.loads(document)
+    _require(type(data) is dict)
+    value = cls(**data)
+    validate(value)
+    _require(_json(asdict(value)) == document)
+    return value
+
+
+def _watch_seed_links(runs, events, configs, bindings, specs, requests):
+    """Validate prospective identities without requiring a claim/session yet."""
+    for field in ("run_id", "operation_id", "broker_request_id", "binding_id", "session_id", "ownership_token", "claim_id"):
+        _require(len({getattr(r, field) for r in runs}) == len(runs))
+    for run in runs:
+        binding = bindings.get(run.binding_id)
+        request = requests.get(run.broker_request_id)
+        _require(binding is not None and binding.spec_id in specs and run.config_id in configs and request is not None)
+        _require(_broker_identity(request))
+        intent = request.consent_request.intent
+        _require((run.broker_request_id, run.operation_id, run.claim_id, run.ownership_token)
+                 == (binding.broker_request_id, binding.operation_id, binding.claim_id, binding.ownership_token)
+                 and (run.run_id, run.operation_id) == (intent.run_id, intent.operation_id)
+                 and run.session_id == _worker_session_id(_json(asdict(binding))))
+    names = {r.run_id for r in runs}
+    _require(len({e.event_id for e in events}) == len(events) and all(e.run_id in names for e in events))
+
+
+def _watch_clock(value):
+    return {"boot_id": value["boot_id"], "utc_ns": value["utc_ns"], "boottime_ns": value["boottime_ns"], "trusted": bool(value["trusted"])}
+
+
+def _check_watch_clock(value):
+    _require(type(value) is dict and set(value) == {"boot_id", "utc_ns", "boottime_ns", "trusted"})
+    _clock(ClockSample(value["boot_id"], value["utc_ns"], value["boottime_ns"]))
+    _boolean(value["trusted"])
+    return value
+
+
+def _watch_marker(row):
+    result = dict(row)
+    for key in ("original_claim_clock", "registered_clock", "last_contact_clock", "pause_clock"):
+        doc = result[key]
+        if doc is not None:
+            value = _check_watch_clock(json.loads(doc))
+            _require(_json(value) == doc)
+            result[key] = value
+    return result
+
+
+def _watch_time_at_least(clock, origin):
+    return (clock["boot_id"] == origin["boot_id"] and clock["utc_ns"] >= origin["utc_ns"]
+            and clock["boottime_ns"] >= origin["boottime_ns"])
+
+
+def _watch_deadline(origin, duration):
+    if origin is None or any(origin[k] + duration > MAX_INT for k in ("utc_ns", "boottime_ns")):
+        return None
+    return {"utc_ns": origin["utc_ns"] + duration, "boottime_ns": origin["boottime_ns"] + duration}
+
+
+def _watch_clock_bad(marker, config, clock):
+    origins = (marker["original_claim_clock"], marker["last_contact_clock"], marker["pause_clock"])
+    return (not clock["trusted"] or any(not _watch_time_at_least(clock, t) for t in origins if t is not None)
+            or _watch_deadline(marker["last_contact_clock"], config.disconnect_ns) is None
+            or (marker["pause_clock"] is not None and _watch_deadline(marker["pause_clock"], config.pause_ns) is None))
+
+
+def _watch_due(marker, config, clock, consent_valid):
+    if _watch_clock_bad(marker, config, clock):
+        return "clock-untrusted"
+    if not consent_valid:
+        return "consent-denied"
+    if clock["boottime_ns"] - marker["last_contact_clock"]["boottime_ns"] > config.disconnect_ns:
+        return "disconnect"
+    pause = marker["pause_clock"]
+    if pause is not None and clock["boottime_ns"] - pause["boottime_ns"] > config.pause_ns:
+        return "pause"
+    return None
+
+
+def _watch_stop_id(run_id, generation):
+    return _digest("gam-offline-watch-stop-v1:" + _json([run_id, generation]))
+
+
+def _watch_stop_event(run, config, marker, reason, clock, audit_id):
+    generation = marker["lease_generation"]
+    logical = {"disconnect": "failed", "pause": "sleep-requested", "clock-untrusted": "stop-required", "consent-denied": "stop-required"}[reason]
+    return {"event_type": "watchdog.stop-required", "event_id": audit_id, "notification_required": True,
+            "run_id": run.run_id, "operation_id": run.operation_id, "claim_id": run.claim_id,
+            "binding_id": run.binding_id, "session_id": run.session_id, "config_id": run.config_id,
+            "config_digest": marker["config_digest"], "config_revision": config.revision,
+            "original_generation": generation, "fenced_generation": min(generation + 1, MAX_INT), "security_epoch": marker["security_epoch"],
+            "original_claim_clock": marker["original_claim_clock"], "last_contact_clock": marker["last_contact_clock"],
+            "pause_clock": marker["pause_clock"], "trigger_clock": clock, "reason": reason, "logical_state": logical,
+            "checkpoint_required": reason == "pause", "checkpoint_ref": None, "stop_id": _watch_stop_id(run.run_id, generation),
+            "termination_state": "Unknown", "actual_runtime_verified": False, "dispatch_allowed": False}
+
+
+def _watch_registration_result(run_id, status="denied", clock=None, stop_id=None):
+    return {"status": status, "run_id": run_id, "registered_clock": clock, "stop_id": stop_id,
+            "actual_runtime_verified": False, "dispatch_allowed": False}
+
+
+def _watch_event_result(event, status="denied", clock=None, stop_id=None):
+    return {"status": status, "event_id": event.event_id, "run_id": event.run_id, "observed_clock": clock, "stop_id": stop_id,
+            "actual_runtime_verified": False, "dispatch_allowed": False}
 
 
 def _rows(con, table, order):
@@ -1659,6 +1836,176 @@ def _validate_workers(rows, clock):
     _require(not any((audit, outbox, decisions)))
 
 
+def _watch_immutable_link(run, rows):
+    b_row = next((r for r in rows["worker_bindings"] if r["binding_id"] == run.binding_id), None)
+    if b_row is None:
+        return None
+    binding = _decode_worker(b_row["document"], OfflineWorkerBinding, _worker_binding)
+    s_row = next((r for r in rows["worker_specs"] if r["spec_id"] == binding.spec_id), None)
+    if s_row is None:
+        return None
+    spec = _decode_worker(s_row["document"], OfflineWorkerSpec, _worker_spec)
+    return _worker_link(binding, spec, rows)
+
+
+def _watch_link_from_db(con, run):
+    # Unlike the worker admission helper, this immutable link remains valid
+    # for a settled operation. Tracking never certifies actual termination.
+    rows = {t: [dict(r) for r in con.execute(f"SELECT * FROM {t}")]
+            for t in (*WORKER_LINK_TABLES, "worker_bindings", "worker_specs")}
+    return _watch_immutable_link(run, rows)
+
+
+def _watch_historical_consent(link, rows, trigger, state=None):
+    i = link["request"].consent_request.intent
+    cap = next(r for r in rows["capabilities"] if r["capability_id"] == link["request"].consent_request.capability_id)
+    decision_id = _decode_consent(cap["document"], OfflineCapability, _capability).decision_id
+    revoked = next((r for r in rows["revocations"] if r["decision_id"] == decision_id), None)
+    if state is None:
+        # Accepted historical events must precede expiry and any strictly
+        # earlier revocation; equal clock values do not establish event order.
+        if revoked is not None and _watch_time_at_least(trigger, revoked) and (trigger["utc_ns"], trigger["boottime_ns"]) != (revoked["utc_ns"], revoked["boottime_ns"]):
+            return False
+        return trigger["utc_ns"] < link["admission"]["expires_utc_ns"] and trigger["boottime_ns"] < link["admission"]["expires_boottime_ns"]
+    _require(type(state) is dict and set(state) == {"locked", "epoch", "revoked", "generation", "valid"})
+    for key in ("locked", "revoked", "valid"):
+        _boolean(state[key])
+    _integer(state["epoch"])
+    _integer(state["generation"])
+    _require(state["epoch"] == rows["security"][0]["epoch"] and state["locked"] == bool(rows["security"][0]["locked"]))
+    if state["revoked"]:
+        _require(revoked is not None and _watch_time_at_least(trigger, revoked) and state["generation"] == min(i.lease_generation + 1, MAX_INT))
+    else:
+        _require(state["generation"] == i.lease_generation)
+        if revoked is not None and _watch_time_at_least(trigger, revoked):
+            _require((trigger["utc_ns"], trigger["boottime_ns"]) == (revoked["utc_ns"], revoked["boottime_ns"]))
+    eligible = (not state["locked"] and not state["revoked"] and state["epoch"] == i.security_epoch
+                and state["generation"] == i.lease_generation < MAX_INT
+                and trigger["utc_ns"] < link["admission"]["expires_utc_ns"] and trigger["boottime_ns"] < link["admission"]["expires_boottime_ns"])
+    _require(state["valid"] == eligible)
+    return eligible
+
+
+def _validate_watchdogs(rows, clock):
+    configs, fixtures, events = {}, {}, {}
+    for row in rows["watchdog_configs"]:
+        config = _decode_watch(row["document"], OfflineWatchdogConfig, _watch_config)
+        _require(config.config_id == row["config_id"] and _digest(row["document"]) == row["digest"])
+        configs[config.config_id] = (config, row)
+    for row in rows["watch_run_fixtures"]:
+        run = _decode_watch(row["document"], OfflineWatchRun, _watch_run)
+        _require((run.run_id, run.operation_id) == (row["run_id"], row["operation_id"]) and _digest(row["document"]) == row["digest"])
+        fixtures[run.run_id] = run
+    for row in rows["watch_event_fixtures"]:
+        e = _decode_watch(row["document"], OfflineWatchEvent, _watch_event)
+        _require((e.event_id, e.run_id) == (row["event_id"], row["run_id"]) and _digest(row["document"]) == row["digest"])
+        events[e.event_id] = (e, row)
+    bindings = {r["binding_id"]: _decode_worker(r["document"], OfflineWorkerBinding, _worker_binding) for r in rows["worker_bindings"]}
+    specs = {r["spec_id"]: r for r in rows["worker_specs"]}
+    requests = {r["broker_request_id"]: _decode_broker(r["document"]) for r in rows["broker_requests"]}
+    _watch_seed_links(tuple(fixtures.values()), tuple(e for e, _ in events.values()), configs, bindings, specs, requests)
+    histories = {}
+    for row in rows["watch_events"]:
+        histories.setdefault(row["run_id"], []).append(row)
+    stops = {r["run_id"]: r for r in rows["watch_stops"]}
+    audits = {r["event_id"]: r for r in rows["watch_audit"]}
+    outboxes = {r["outbox_id"]: r for r in rows["watch_outbox"]}
+    for raw in rows["watch_runs"]:
+        marker = _watch_marker(raw)
+        rid = marker["run_id"]
+        _require(rid in fixtures)
+        run = fixtures[rid]
+        config, config_row = configs[run.config_id]
+        link = _watch_immutable_link(run, rows)
+        _require(link is not None and marker["config_digest"] == config_row["digest"])
+        i = link["request"].consent_request.intent
+        origin = link["claim_evidence"]["clock"]
+        _require(marker["original_claim_clock"] == origin and origin["trusted"]
+                 and marker["lease_generation"] == i.lease_generation and marker["security_epoch"] == i.security_epoch)
+        registered = marker["registered_clock"]
+        _require(registered is not None and _watch_time_at_least(registered, origin) and _watch_time_at_least(clock, registered))
+        if not registered["trusted"]:
+            _require(not clock["trusted"] and registered["utc_ns"] == clock["utc_ns"] and registered["boottime_ns"] == clock["boottime_ns"])
+        replay = {**marker, "last_contact_clock": origin, "pause_clock": None}
+        last = registered
+        history = sorted(histories.pop(rid, []), key=lambda r: r["ordinal"])
+        stop = stops.pop(rid, None)
+        if _watch_due(replay, config, registered, _watch_historical_consent(link, rows, registered)) is not None:
+            _require(stop is not None and stop["at_registration"] == 1
+                     and marker["registration_stop_id"] == stop["stop_id"] and not history)
+            _require(_check_watch_clock(json.loads(stop["event"])["trigger_clock"]) == registered)
+        for ordinal, row in enumerate(history, 1):
+            fixture = events.get(row["event_id"])
+            _require(fixture is not None)
+            event, f = fixture
+            _require(row["ordinal"] == ordinal and (row["document"], row["digest"]) == (f["document"], f["digest"])
+                     and (event.run_id, event.ownership_token, event.lease_generation, event.security_epoch) ==
+                     (rid, run.ownership_token, i.lease_generation, i.security_epoch))
+            observed = _check_watch_clock(json.loads(row["observed_clock"]))
+            _require(_json(observed) == row["observed_clock"] and observed["trusted"] and last["trusted"]
+                     and _watch_time_at_least(observed, last) and _watch_time_at_least(clock, observed))
+            _require(_watch_due(replay, config, observed, _watch_historical_consent(link, rows, observed)) is None)
+            if event.kind == "heartbeat":
+                _require(_watch_deadline(observed, config.disconnect_ns) is not None)
+                replay["last_contact_clock"] = observed
+            elif event.kind == "pause":
+                _require(replay["pause_clock"] is None and _watch_deadline(observed, config.pause_ns) is not None)
+                replay["pause_clock"] = observed
+            last = observed
+        _require((marker["last_contact_clock"], marker["pause_clock"]) == (replay["last_contact_clock"], replay["pause_clock"]))
+        _require(type(marker["fenced"]) is int and marker["fenced"] == int(stop is not None))
+        if stop is None:
+            _require(marker["stop_id"] is None and marker["registration_stop_id"] is None
+                     and marker["current_generation"] == marker["lease_generation"] and not marker["checkpoint_required"]
+                     and marker["checkpoint_ref"] is None and marker["logical_state"] == ("paused" if replay["pause_clock"] else "tracking"))
+            continue
+        event = json.loads(stop["event"])
+        _require(type(event) is dict)
+        trigger = _check_watch_clock(event["trigger_clock"])
+        _require(_watch_time_at_least(trigger, last) and _watch_time_at_least(clock, trigger))
+        if not trigger["trusted"]:
+            _require(not clock["trusted"] and trigger["utc_ns"] == clock["utc_ns"] and trigger["boottime_ns"] == clock["boottime_ns"])
+        if _watch_clock_bad(replay, config, trigger):
+            _require(stop["consent_state"] is None)
+            valid = False
+        else:
+            state = json.loads(stop["consent_state"])
+            _require(_json(state) == stop["consent_state"])
+            valid = _watch_historical_consent(link, rows, trigger, state)
+        reason = _watch_due(replay, config, trigger, valid)
+        if stop["rejected_event"] is not None:
+            evidence = json.loads(stop["rejected_event"])
+            _require(type(evidence) is dict and set(evidence) == {"event_id", "digest", "kind"}
+                     and _json(evidence) == stop["rejected_event"] and not stop["at_registration"]
+                     and valid and reason is None)
+            fixture = events.get(evidence["event_id"])
+            _require(fixture is not None)
+            rejected, f = fixture
+            _require((evidence["digest"], evidence["kind"]) == (f["digest"], rejected.kind)
+                     and (rejected.run_id, rejected.ownership_token, rejected.lease_generation, rejected.security_epoch) ==
+                     (rid, run.ownership_token, i.lease_generation, i.security_epoch)
+                     and not any(r["event_id"] == rejected.event_id for r in history))
+            _require(rejected.kind == "heartbeat" or (rejected.kind == "pause" and replay["pause_clock"] is None))
+            duration = config.disconnect_ns if rejected.kind == "heartbeat" else config.pause_ns
+            _require(_watch_deadline(trigger, duration) is None)
+            reason = "clock-untrusted"
+        _require(reason is not None)
+        expected = _watch_stop_event(run, config, replay, reason, trigger, stop["audit_id"])
+        _require(stop["stop_id"] == marker["stop_id"] == expected["stop_id"] and _json(expected) == stop["event"]
+                 and marker["current_generation"] == expected["fenced_generation"] and marker["logical_state"] == expected["logical_state"]
+                 and bool(marker["checkpoint_required"]) == expected["checkpoint_required"] and marker["checkpoint_ref"] is None)
+        _require(type(stop["at_registration"]) is int and stop["at_registration"] in (0, 1)
+                 and (marker["registration_stop_id"] is not None) == bool(stop["at_registration"]))
+        if stop["at_registration"]:
+            _require(marker["registration_stop_id"] == stop["stop_id"] and not history and trigger == registered)
+        _id(stop["audit_id"])
+        _id(stop["outbox_id"])
+        a, o = audits.pop(stop["audit_id"], None), outboxes.pop(stop["outbox_id"], None)
+        _require(a is not None and o is not None and a["run_id"] == o["run_id"] == rid and a["event"] == o["event"] == stop["event"]
+                 and o["delivery_status"] == "pending")
+    _require(not any((histories, stops, audits, outboxes)))
+
+
 def _validate_state(con):
     """Check the complete WP1A state, including invariants beyond SQLite FKs.
 
@@ -1672,7 +2019,8 @@ def _validate_state(con):
               "quota_observations", "quota_requests", "broker_requests", "broker_decisions", "broker_audit", "broker_outbox",
               "broker_capability_uses", "broker_claim_decisions", "broker_claim_audit", "broker_claim_outbox",
               "worker_specs", "worker_bindings", "broker_frame_fixtures", "worker_sessions", "worker_audit", "worker_outbox",
-              "broker_frame_decisions")
+              "broker_frame_decisions", "watchdog_configs", "watch_run_fixtures", "watch_event_fixtures", "watch_runs",
+              "watch_events", "watch_stops", "watch_audit", "watch_outbox")
     rows = {}
     for table in tables:
         _require(con.execute(f"SELECT count(*) FROM {table}").fetchone()[0] <= MAX_ROWS)
@@ -1691,6 +2039,7 @@ def _validate_state(con):
     _validate_quota(rows)
     _validate_broker(rows, clock, security)
     _validate_workers(rows, clock)
+    _validate_watchdogs(rows, clock)
     windows = {}
     for row in rows["windows"]:
         w = WindowLimit(**row)
@@ -2014,6 +2363,8 @@ def _checkpoint_blockers(con):
         blockers.add("unsettled-operation")
     if con.execute("SELECT 1 FROM pool_blocks LIMIT 1").fetchone():
         blockers.add("pool-overrun")
+    if con.execute("SELECT 1 FROM watch_runs LIMIT 1").fetchone():
+        blockers.add("unverified-watch-termination")
     return blockers
 
 
@@ -2370,7 +2721,10 @@ class Ledger:
                               broker_requests: tuple[OfflineBrokerRequest, ...] = (),
                               worker_specs: tuple[OfflineWorkerSpec, ...] = (),
                               worker_bindings: tuple[OfflineWorkerBinding, ...] = (),
-                              broker_frames: tuple[OfflineBrokerFrameFixture, ...] = ()) -> None:
+                              broker_frames: tuple[OfflineBrokerFrameFixture, ...] = (),
+                              watchdog_configs: tuple[OfflineWatchdogConfig, ...] = (),
+                              watch_runs: tuple[OfflineWatchRun, ...] = (),
+                              watch_events: tuple[OfflineWatchEvent, ...] = ()) -> None:
         _clock(clock)
         _integer(security_epoch)
         _boolean(locked)
@@ -2382,6 +2736,15 @@ class Ledger:
         _tuple(worker_specs, OfflineWorkerSpec)
         _tuple(worker_bindings, OfflineWorkerBinding)
         _tuple(broker_frames, OfflineBrokerFrameFixture)
+        watch_bytes = 0
+        for records, cls, validate in ((watchdog_configs, OfflineWatchdogConfig, _watch_config),
+                                       (watch_runs, OfflineWatchRun, _watch_run), (watch_events, OfflineWatchEvent, _watch_event)):
+            _tuple(records, cls)
+            for record in records:
+                validate(record)
+                watch_bytes += len(_json(asdict(record)).encode())
+                _require(watch_bytes <= MAX_STATE)
+        _require(len({c.config_id for c in watchdog_configs}) == len(watchdog_configs))
         for spec in worker_specs:
             _worker_spec(spec)
         for binding in worker_bindings:
@@ -2401,6 +2764,9 @@ class Ledger:
             broker_bounds += sum(len(i.bounds) for i in _broker_intents(req))
             _require(broker_bounds <= MAX_ROWS)
         _require(len({r.broker_request_id for r in broker_requests}) == len(broker_requests))
+        _watch_seed_links(watch_runs, watch_events, {c.config_id: c for c in watchdog_configs},
+                          {b.binding_id: b for b in worker_bindings}, {s.spec_id: s for s in worker_specs},
+                          {r.broker_request_id: r for r in broker_requests})
         broker_scope = _broker_scope(broker_requests)
         consent_records = tuple(zip(CONSENT_FIXTURES, (principals, decisions, capabilities, revocations)))
         quota_records = tuple(zip(QUOTA_FIXTURES, (quota_policies, quota_observations, quota_requests)))
@@ -2502,6 +2868,18 @@ class Ledger:
                 doc = _json(asdict(fixture))
                 if con.execute("INSERT INTO broker_frame_fixtures VALUES (?,?,?,?)", (fixture.binding_id, fixture.message.request_id,
                                 doc, _digest(doc))).rowcount != 1:
+                    raise LedgerStorageError("offline ledger storage failed")
+            for config in watchdog_configs:
+                doc = _json(asdict(config))
+                if con.execute("INSERT INTO watchdog_configs VALUES (?,?,?)", (config.config_id, doc, _digest(doc))).rowcount != 1:
+                    raise LedgerStorageError("offline ledger storage failed")
+            for run in watch_runs:
+                doc = _json(asdict(run))
+                if con.execute("INSERT INTO watch_run_fixtures VALUES (?,?,?,?)", (run.run_id, run.operation_id, doc, _digest(doc))).rowcount != 1:
+                    raise LedgerStorageError("offline ledger storage failed")
+            for event in watch_events:
+                doc = _json(asdict(event))
+                if con.execute("INSERT INTO watch_event_fixtures VALUES (?,?,?,?)", (event.event_id, event.run_id, doc, _digest(doc))).rowcount != 1:
                     raise LedgerStorageError("offline ledger storage failed")
 
     def evaluate_offline_quota(self, request: OfflineQuotaRequest) -> dict:
@@ -2882,6 +3260,178 @@ class Ledger:
         _require(con.execute("INSERT INTO worker_audit VALUES (?,?,?,?)", (row["audit_id"], row["session_id"], event["event_type"], doc)).rowcount == 1)
         _require(con.execute("INSERT INTO worker_outbox VALUES (?,?,?,?,'pending')", (row["outbox_id"], row["session_id"], event["event_type"], doc)).rowcount == 1)
 
+    @staticmethod
+    def _watch_context(con, run):
+        row = con.execute("SELECT * FROM watchdog_configs WHERE config_id=?", (run.config_id,)).fetchone()
+        _require(row is not None)
+        config = _decode_watch(row["document"], OfflineWatchdogConfig, _watch_config)
+        return config, row["digest"], _watch_link_from_db(con, run)
+
+    def _watch_plan_stop(self, con, run, config, marker, link, clock, *, registration=False, rejected_event=None):
+        if marker["fenced"]:
+            return None
+        consent_state = None
+        consent_valid = False
+        if not _watch_clock_bad(marker, config, clock):
+            consent_valid = self._worker_current_consent(con, link, clock)
+            cap = _decode_consent(con.execute("SELECT document FROM capabilities WHERE capability_id=?",
+                                  (link["request"].consent_request.capability_id,)).fetchone()[0], OfflineCapability, _capability)
+            d = con.execute("SELECT current_generation,revoked FROM decisions WHERE decision_id=?", (cap.decision_id,)).fetchone()
+            s = con.execute("SELECT epoch,locked FROM security").fetchone()
+            consent_state = {"locked": bool(s["locked"]), "epoch": s["epoch"], "revoked": bool(d["revoked"]),
+                             "generation": d["current_generation"], "valid": consent_valid}
+        reason = _watch_due(marker, config, clock, consent_valid)
+        if rejected_event is not None:
+            _require(reason is None and consent_valid and not registration)
+            reason = "clock-untrusted"
+        if reason is None:
+            return None
+        audit_id, outbox_id = uuid4().hex, uuid4().hex
+        event = _watch_stop_event(run, config, marker, reason, clock, audit_id)
+        return {"stop_id": event["stop_id"], "run_id": run.run_id, "event": _json(event),
+                "consent_state": _json(consent_state) if consent_state is not None else None,
+                "rejected_event": _json(rejected_event) if rejected_event is not None else None,
+                "at_registration": int(registration), "audit_id": audit_id, "outbox_id": outbox_id}
+
+    @staticmethod
+    def _watch_preflight(con, plans, *, marker=False, receipt=False):
+        counts = {"watch_stops": len(plans), "watch_audit": len(plans), "watch_outbox": len(plans),
+                  "watch_runs": int(marker), "watch_events": int(receipt)}
+        for table, added in counts.items():
+            _require(con.execute(f"SELECT count(*) FROM {table}").fetchone()[0] + added <= MAX_ROWS)
+        planned = sum(3 * len(p["event"].encode()) + len(_json(p).encode()) for p in plans) + 4096 * (int(marker) + int(receipt))
+        page_bytes = con.execute("PRAGMA page_count").fetchone()[0] * con.execute("PRAGMA page_size").fetchone()[0]
+        _require(page_bytes + planned <= MAX_STATE)
+
+    @staticmethod
+    def _watch_apply_stop(con, plan):
+        event = json.loads(plan["event"])
+        rid, stop_id = plan["run_id"], plan["stop_id"]
+        _require(con.execute("INSERT INTO watch_audit VALUES (?,?,?)", (plan["audit_id"], rid, plan["event"])).rowcount == 1)
+        _require(con.execute("INSERT INTO watch_outbox VALUES (?,?,?,'pending')", (plan["outbox_id"], rid, plan["event"])).rowcount == 1)
+        _require(con.execute("INSERT INTO watch_stops VALUES (?,?,?,?,?,?,?,?)", tuple(plan.values())).rowcount == 1)
+        _require(con.execute("UPDATE watch_runs SET current_generation=?,fenced=1,stop_id=?,logical_state=?,checkpoint_required=?,registration_stop_id=CASE WHEN ? THEN ? ELSE registration_stop_id END WHERE run_id=? AND fenced=0",
+                             (event["fenced_generation"], stop_id, event["logical_state"], event["checkpoint_required"],
+                              plan["at_registration"], stop_id, rid)).rowcount == 1)
+
+    def register_offline_watch_run(self, run: OfflineWatchRun) -> dict:
+        _watch_run(run)
+        doc = _json(asdict(run))
+        with self._transaction() as con:
+            fixture = con.execute("SELECT * FROM watch_run_fixtures WHERE run_id=?", (run.run_id,)).fetchone()
+            if fixture is None or (fixture["document"], fixture["digest"]) != (doc, _digest(doc)):
+                return _watch_registration_result(run.run_id)
+            prior = con.execute("SELECT * FROM watch_runs WHERE run_id=?", (run.run_id,)).fetchone()
+            if prior is not None:
+                return _watch_registration_result(run.run_id, "duplicate", json.loads(prior["registered_clock"]), prior["registration_stop_id"])
+            config, config_digest, link = self._watch_context(con, run)
+            if link is None:
+                return _watch_registration_result(run.run_id)
+            clock = _watch_clock(con.execute("SELECT * FROM clock").fetchone())
+            origin = link["claim_evidence"]["clock"]
+            i = link["request"].consent_request.intent
+            marker = {"run_id": run.run_id, "config_digest": config_digest, "original_claim_clock": origin,
+                      "registered_clock": clock, "registration_stop_id": None, "last_contact_clock": origin, "pause_clock": None,
+                      "lease_generation": i.lease_generation, "current_generation": i.lease_generation, "security_epoch": i.security_epoch,
+                      "fenced": 0, "stop_id": None, "logical_state": "tracking", "checkpoint_required": 0, "checkpoint_ref": None}
+            plan = self._watch_plan_stop(con, run, config, marker, link, clock, registration=True)
+            self._watch_preflight(con, [plan] if plan else [], marker=True)
+            with _mutation(con):
+                stored = {**marker, "original_claim_clock": _json(origin), "registered_clock": _json(clock), "last_contact_clock": _json(origin)}
+                _require(con.execute("INSERT INTO watch_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", tuple(stored.values())).rowcount == 1)
+                if plan is not None:
+                    self._watch_apply_stop(con, plan)
+                return _watch_registration_result(run.run_id, "registered", clock, plan["stop_id"] if plan else None)
+
+    def record_offline_watch_event(self, event: OfflineWatchEvent) -> dict:
+        _watch_event(event)
+        doc = _json(asdict(event))
+        with self._transaction() as con:
+            fixture = con.execute("SELECT * FROM watch_event_fixtures WHERE event_id=?", (event.event_id,)).fetchone()
+            raw = con.execute("SELECT * FROM watch_runs WHERE run_id=?", (event.run_id,)).fetchone()
+            if fixture is None or (fixture["document"], fixture["digest"]) != (doc, _digest(doc)) or raw is None:
+                return _watch_event_result(event)
+            marker = _watch_marker(raw)
+            run = _decode_watch(con.execute("SELECT document FROM watch_run_fixtures WHERE run_id=?", (event.run_id,)).fetchone()[0], OfflineWatchRun, _watch_run)
+            if (event.ownership_token, event.lease_generation, event.security_epoch) != (run.ownership_token, marker["lease_generation"], marker["security_epoch"]):
+                return _watch_event_result(event)
+            prior = con.execute("SELECT * FROM watch_events WHERE event_id=?", (event.event_id,)).fetchone()
+            if prior is not None:
+                return _watch_event_result(event, "duplicate", json.loads(prior["observed_clock"]))
+            if marker["fenced"]:
+                return _watch_event_result(event, stop_id=marker["stop_id"])
+            config, _, link = self._watch_context(con, run)
+            _require(link is not None)
+            clock = _watch_clock(con.execute("SELECT * FROM clock").fetchone())
+            plan = self._watch_plan_stop(con, run, config, marker, link, clock)
+            if plan is not None:
+                self._watch_preflight(con, [plan])
+                with _mutation(con):
+                    self._watch_apply_stop(con, plan)
+                    return _watch_event_result(event, stop_id=plan["stop_id"])
+            if (event.lease_generation != marker["current_generation"] or event.security_epoch != marker["security_epoch"]
+                    or (event.kind == "pause" and marker["pause_clock"] is not None)):
+                return _watch_event_result(event)
+            duration = {"heartbeat": config.disconnect_ns, "pause": config.pause_ns}.get(event.kind)
+            if duration is not None and _watch_deadline(clock, duration) is None:
+                plan = self._watch_plan_stop(con, run, config, marker, link, clock,
+                                             rejected_event={"event_id": event.event_id, "digest": fixture["digest"], "kind": event.kind})
+                self._watch_preflight(con, [plan])
+                with _mutation(con):
+                    self._watch_apply_stop(con, plan)
+                    return _watch_event_result(event, stop_id=plan["stop_id"])
+            ordinal = con.execute("SELECT count(*) FROM watch_events WHERE run_id=?", (event.run_id,)).fetchone()[0] + 1
+            self._watch_preflight(con, [], receipt=True)
+            with _mutation(con):
+                _require(con.execute("INSERT INTO watch_events VALUES (?,?,?,?,?,?)", (event.event_id, event.run_id, ordinal, doc, _digest(doc), _json(clock))).rowcount == 1)
+                if event.kind == "heartbeat":
+                    _require(con.execute("UPDATE watch_runs SET last_contact_clock=? WHERE run_id=? AND fenced=0", (_json(clock), event.run_id)).rowcount == 1)
+                elif event.kind == "pause":
+                    _require(con.execute("UPDATE watch_runs SET pause_clock=?,logical_state='paused' WHERE run_id=? AND fenced=0 AND pause_clock IS NULL", (_json(clock), event.run_id)).rowcount == 1)
+                return _watch_event_result(event, "recorded", clock)
+
+    def tick_offline_watchdog(self) -> dict:
+        with self._transaction() as con:
+            plans = []
+            clock_row = con.execute("SELECT * FROM clock").fetchone()
+            for raw in con.execute("SELECT * FROM watch_runs ORDER BY run_id"):
+                marker = _watch_marker(raw)
+                if marker["fenced"]:
+                    continue
+                run = _decode_watch(con.execute("SELECT document FROM watch_run_fixtures WHERE run_id=?", (marker["run_id"],)).fetchone()[0], OfflineWatchRun, _watch_run)
+                config, _, link = self._watch_context(con, run)
+                _require(link is not None and clock_row is not None)
+                plan = self._watch_plan_stop(con, run, config, marker, link, _watch_clock(clock_row))
+                if plan:
+                    plans.append(plan)
+            if plans:
+                self._watch_preflight(con, plans)
+                with _mutation(con):
+                    for plan in plans:
+                        self._watch_apply_stop(con, plan)
+            return {"status": "evaluated", "stop_ids": [r[0] for r in con.execute("SELECT stop_id FROM watch_stops ORDER BY run_id")],
+                    "actual_runtime_verified": False, "dispatch_allowed": False}
+
+    def _watch_admit_worker(self, con, operation_id):
+        fixture = con.execute("SELECT document FROM watch_run_fixtures WHERE operation_id=?", (operation_id,)).fetchone()
+        if fixture is None:
+            return True
+        run = _decode_watch(fixture[0], OfflineWatchRun, _watch_run)
+        row = con.execute("SELECT * FROM watch_runs WHERE run_id=?", (run.run_id,)).fetchone()
+        if row is None or row["fenced"]:
+            return False
+        marker = _watch_marker(row)
+        config, _, link = self._watch_context(con, run)
+        _require(link is not None)
+        clock = _watch_clock(con.execute("SELECT * FROM clock").fetchone())
+        plan = self._watch_plan_stop(con, run, config, marker, link, clock)
+        if plan is not None:
+            self._watch_preflight(con, [plan])
+            with _mutation(con):
+                self._watch_apply_stop(con, plan)
+            return False
+        return True
+
     def open_offline_worker(self, binding: OfflineWorkerBinding) -> dict:
         _worker_binding(binding)
         doc = _json(asdict(binding))
@@ -2897,6 +3447,8 @@ class Ledger:
                 if len(prior) == 1 and (prior[0]["binding_id"], prior[0]["session_id"], prior[0]["binding_digest"]) == (binding.binding_id, session_id, digest):
                     return _worker_open_result(binding.binding_id, prior[0], "duplicate")
                 raise LedgerConflict("offline ledger conflict")
+            if not self._watch_admit_worker(con, binding.operation_id):
+                return _worker_open_result(binding.binding_id)
             spec_row = con.execute("SELECT * FROM worker_specs WHERE spec_id=?", (binding.spec_id,)).fetchone()
             if spec_row is None:
                 return _worker_open_result(binding.binding_id)
@@ -2930,14 +3482,19 @@ class Ledger:
                 return _frame_result(session_id)
             binding = _decode_worker(con.execute("SELECT document FROM worker_bindings WHERE binding_id=?", (session["binding_id"],)).fetchone()[0], OfflineWorkerBinding, _worker_binding)
             spec = _decode_worker(con.execute("SELECT document FROM worker_specs WHERE spec_id=?", (session["spec_id"],)).fetchone()[0], OfflineWorkerSpec, _worker_spec)
-            size = len(frame)
-            oversize = size > min(spec.max_frame_bytes, spec.max_input_bytes)
-            digest = None if oversize else hashlib.sha256(frame).hexdigest()
             if session["closed"]:
+                size = len(frame)
+                oversize = size > min(spec.max_frame_bytes, spec.max_input_bytes)
+                digest = None if oversize else hashlib.sha256(frame).hexdigest()
                 prior = con.execute("SELECT * FROM broker_frame_decisions WHERE session_id=?", (session_id,)).fetchone()
                 if digest is not None and prior["frame_digest"] == digest and prior["frame_size"] == size:
                     return _frame_result(session_id, prior, status="duplicate")
                 raise LedgerConflict("offline ledger conflict")
+            if not self._watch_admit_worker(con, session["operation_id"]):
+                return _frame_result(session_id)
+            size = len(frame)
+            oversize = size > min(spec.max_frame_bytes, spec.max_input_bytes)
+            digest = None if oversize else hashlib.sha256(frame).hexdigest()
             clock = con.execute("SELECT * FROM clock").fetchone()
             request_id = None
             response_digest = response_size = None
@@ -3254,6 +3811,31 @@ class Ledger:
                                       for r in con.execute("SELECT * FROM worker_audit ORDER BY event_id")]
             result["worker_outbox"] = [{"outbox_id": r["outbox_id"], "event": json.loads(r["event"]), "delivery_status": r["delivery_status"]}
                                        for r in con.execute("SELECT * FROM worker_outbox ORDER BY outbox_id")]
+            result["watchdog_configs"] = [{**json.loads(r["document"]), "digest": r["digest"]}
+                                          for r in con.execute("SELECT * FROM watchdog_configs ORDER BY config_id")]
+            result["watch_run_fixtures"] = [{**json.loads(r["document"]), "digest": r["digest"]}
+                                             for r in con.execute("SELECT * FROM watch_run_fixtures ORDER BY run_id")]
+            result["watch_event_fixtures"] = [dict(r) for r in con.execute("SELECT event_id,digest FROM watch_event_fixtures ORDER BY event_id")]
+            run_map = {r["run_id"]: r for r in result["watch_run_fixtures"]}
+            config_map = {r["config_id"]: r for r in result["watchdog_configs"]}
+            result["watch_runs"] = []
+            for row in con.execute("SELECT * FROM watch_runs ORDER BY run_id"):
+                marker = _watch_marker(row)
+                run = run_map[marker["run_id"]]
+                config = config_map[run["config_id"]]
+                disconnect = _watch_deadline(marker["last_contact_clock"], config["disconnect_ns"])
+                pause = _watch_deadline(marker["pause_clock"], config["pause_ns"])
+                result["watch_runs"].append({**{k: v for k, v in run.items() if k != "digest"}, **marker,
+                    "fenced": bool(marker["fenced"]), "checkpoint_required": bool(marker["checkpoint_required"]),
+                    "disconnect_deadline": disconnect, "pause_deadline": pause,
+                    "termination_state": "Unknown", "actual_runtime_verified": False, "dispatch_allowed": False})
+            result["watch_events"] = [{**json.loads(r["document"]), "digest": r["digest"], "ordinal": r["ordinal"],
+                                       "observed_clock": json.loads(r["observed_clock"])} for r in con.execute("SELECT * FROM watch_events ORDER BY run_id,ordinal")]
+            result["watch_stops"] = [{**json.loads(r["event"]), "audit_id": r["audit_id"], "outbox_id": r["outbox_id"]}
+                                      for r in con.execute("SELECT * FROM watch_stops ORDER BY run_id")]
+            result["watch_audit"] = [{"event_id": r["event_id"], "event": json.loads(r["event"])} for r in con.execute("SELECT * FROM watch_audit ORDER BY event_id")]
+            result["watch_outbox"] = [{"outbox_id": r["outbox_id"], "event": json.loads(r["event"]), "delivery_status": r["delivery_status"]}
+                                      for r in con.execute("SELECT * FROM watch_outbox ORDER BY outbox_id")]
             for table, key in (("quota_policies", "policy_id"), ("quota_observations", "observation_id")):
                 result[table] = _rows(con, table, key)
                 for row in result[table]:
